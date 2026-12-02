@@ -1,0 +1,42 @@
+name: kyomi
+description: "Kyomi (興味) — Anime immersion video player with Crunchyroll-grade interactive subtitles, auto-retiming, Wi-Fi transfer, and Yomitan dictionary popups."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+
+  # Hardware-accelerated MKV / HEVC / FLAC / ASS video engine (libmpv)
+  media_kit: ^1.1.11
+  media_kit_video: ^1.2.5
+  media_kit_libs_ios_video: ^1.1.4
+
+  # Local Wi-Fi Drag-and-Drop Transfer Server
+  shelf: ^1.4.2
+  shelf_router: ^1.1.4
+  network_info_plus: ^6.1.3
+  qr_flutter: ^4.1.0
+  wakelock_plus: ^1.2.10
+
+  # Yomitan ZIP Dictionary + SQLite Storage + File Picker + Japanese TTS
+  sqflite: ^2.4.1
+  sqflite_common_ffi: ^2.3.4
+  archive: ^3.6.1
+  path: ^1.9.0
+  path_provider: ^2.1.5
+  file_picker: ^8.1.7
+  shared_preferences: ^2.3.5
+  flutter_tts: ^4.2.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
