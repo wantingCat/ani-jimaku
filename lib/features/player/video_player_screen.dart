@@ -209,30 +209,48 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     _scheduleHudHide();
   }
 
+  bool _cuesContainJapanese(List<SubtitleCue> cues) {
+    final jpRe = RegExp(r'[ぁ-んァ-ヶ一-龯]');
+    for (final c in cues.take(25)) {
+      if (jpRe.hasMatch(c.plainText)) return true;
+    }
+    return false;
+  }
+
   Future<void> _loadSubtitles() async {
-    // 1. Load external primary subtitle if present
+    // 1. Load external primary subtitle if present (UTF-8 / UTF-16 resilient)
     if (_activePrimarySubPath != null &&
         await File(_activePrimarySubPath!).exists()) {
-      final raw = await File(_activePrimarySubPath!).readAsString();
-      final parsed =
-          SubtitleParser.parse(raw, fileName: _activePrimarySubPath!);
-      if (mounted) setState(() => _primaryCues = parsed);
+      try {
+        final raw =
+            await SubtitleParser.readSubtitleFile(File(_activePrimarySubPath!));
+        final parsed =
+            SubtitleParser.parse(raw, fileName: _activePrimarySubPath!);
+        if (mounted && parsed.isNotEmpty) {
+          setState(() => _primaryCues = parsed);
+        }
+      } catch (_) {}
     }
 
     // 2. Load external secondary English subtitle if present
     if (widget.episode.secondarySubtitlePath != null &&
         await File(widget.episode.secondarySubtitlePath!).exists()) {
-      final raw = await File(widget.episode.secondarySubtitlePath!).readAsString();
-      final parsed = SubtitleParser.parse(
-        raw,
-        fileName: widget.episode.secondarySubtitlePath!,
-      );
-      if (mounted) setState(() => _secondaryCues = parsed);
+      try {
+        final raw = await SubtitleParser.readSubtitleFile(
+          File(widget.episode.secondarySubtitlePath!),
+        );
+        final parsed = SubtitleParser.parse(
+          raw,
+          fileName: widget.episode.secondarySubtitlePath!,
+        );
+        if (mounted && parsed.isNotEmpty) {
+          setState(() => _secondaryCues = parsed);
+        }
+      } catch (_) {}
     }
 
-    // 3. Extract embedded MKV subtitle tracks in background Isolate (used for
-    //    English Peek, Auto-Retime Reference, or fallback Japanese subs!)
-    setState(() => _extractingEmbedded = true);
+    // 3. Extract embedded MKV subtitle tracks in background Isolate
+    if (mounted) setState(() => _extractingEmbedded = true);
     final extracted =
         await MkvSubtitleExtractor.extractFromFile(widget.episode.videoPath);
     if (!mounted) return;
@@ -241,27 +259,35 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       _extractingEmbedded = false;
       _embeddedSubs = extracted;
 
-      // Fallback to embedded Japanese track if no external Japanese file was provided
-      if (_primaryCues.isEmpty && extracted.tracks.isNotEmpty) {
-        final jpTrack = extracted.tracks.where((t) => t.isJapanese).firstOrNull;
-        if (jpTrack != null) {
-          _selectedEmbeddedPrimaryTrack = jpTrack.trackNumber;
-          _primaryCues = extracted.cuesByTrack[jpTrack.trackNumber] ?? const [];
-        }
+      // Pick best embedded reference/English dialogue track (excluding Signs & Songs)
+      final enFull = extracted.tracks
+              .where((t) => t.isEnglish && !t.isSignsOnly)
+              .firstOrNull ??
+          extracted.tracks.where((t) => t.isEnglish).firstOrNull ??
+          extracted.tracks.where((t) => !t.isJapanese && !t.isSignsOnly).firstOrNull;
+
+      if (_secondaryCues.isEmpty && enFull != null) {
+        _selectedEmbeddedSecondaryTrack = enFull.trackNumber;
+        _secondaryCues = extracted.cuesByTrack[enFull.trackNumber] ?? const [];
       }
 
-      // Pick best embedded English dialogue track (excluding Signs & Songs) for Peek & Auto-Retime!
-      if (_secondaryCues.isEmpty && extracted.tracks.isNotEmpty) {
-        final enFull = extracted.tracks
-                .where((t) => t.isEnglish && !t.isSignsOnly)
-                .firstOrNull ??
-            extracted.tracks.where((t) => t.isEnglish).firstOrNull ??
-            extracted.tracks.where((t) => !t.isJapanese && !t.isSignsOnly).firstOrNull;
+      // Auto-populate Primary Subtitles if no external file was paired yet:
+      if (_primaryCues.isEmpty && extracted.tracks.isNotEmpty) {
+        // Check explicit Japanese tag first, then untagged [UND] tracks containing kana/kanji,
+        // and finally fall back to the first dialogue subtitle track so subs are NEVER blank!
+        EmbeddedSubtitleTrackInfo? chosenPrimary =
+            extracted.tracks.where((t) => t.isJapanese).firstOrNull;
 
-        if (enFull != null) {
-          _selectedEmbeddedSecondaryTrack = enFull.trackNumber;
-          _secondaryCues = extracted.cuesByTrack[enFull.trackNumber] ?? const [];
-        }
+        chosenPrimary ??= extracted.tracks.where((t) {
+          final cues = extracted.cuesByTrack[t.trackNumber] ?? const [];
+          return _cuesContainJapanese(cues);
+        }).firstOrNull;
+
+        chosenPrimary ??= enFull ?? extracted.tracks.first;
+
+        _selectedEmbeddedPrimaryTrack = chosenPrimary.trackNumber;
+        _primaryCues =
+            extracted.cuesByTrack[chosenPrimary.trackNumber] ?? const [];
       }
     });
   }
@@ -467,18 +493,31 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       allowedExtensions: ['srt', 'ass', 'ssa', 'vtt'],
     );
     if (res == null || res.files.single.path == null) return;
-    final pickedPath = res.files.single.path!;
-    final content = await File(pickedPath).readAsString();
-    final parsed = SubtitleParser.parse(content, fileName: pickedPath);
+    final srcPath = res.files.single.path!;
+
+    // Copy into series directory so iOS doesn't purge FilePicker's tmp/ inbox!
+    String persistentPath = srcPath;
+    try {
+      final seriesDir = p.dirname(widget.episode.videoPath);
+      final dest = p.join(seriesDir, p.basename(srcPath));
+      if (srcPath != dest) {
+        await File(srcPath).copy(dest);
+      }
+      persistentPath = dest;
+    } catch (_) {}
+
+    final content = await SubtitleParser.readSubtitleFile(File(persistentPath));
+    final parsed = SubtitleParser.parse(content, fileName: persistentPath);
     if (!mounted) return;
     setState(() {
-      _activePrimarySubPath = pickedPath;
+      _activePrimarySubPath = persistentPath;
+      _selectedEmbeddedPrimaryTrack = null;
       _primaryCues = parsed;
       _preRetimeBackupCues = null;
       _subtitleOffsetMs = 0;
     });
     await _persistWatchProgress();
-    _showToast('Loaded ${p.basename(pickedPath)} (${parsed.length} lines)');
+    _showToast('Loaded ${p.basename(persistentPath)} (${parsed.length} lines)');
   }
 
   void _showToast(String message) {
@@ -1158,10 +1197,82 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                         ),
                       ),
 
-                      if (_embeddedSubs.tracks.isNotEmpty) ...[
+                      if (widget.availableSeriesSubtitles.isNotEmpty ||
+                          _embeddedSubs.tracks.isNotEmpty ||
+                          _primaryCues.isNotEmpty) ...[
                         const Divider(height: 24),
                         const Text(
-                          'Embedded MKV Subtitle Tracks (Reference / Fallback)',
+                          'Primary Subtitle Track (Main Cinema Display)',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            ChoiceChip(
+                              label: const Text('Off'),
+                              selected: _primaryCues.isEmpty,
+                              onSelected: (_) {
+                                setState(() {
+                                  _primaryCues = const [];
+                                  _selectedEmbeddedPrimaryTrack = null;
+                                  _activePrimarySubPath = null;
+                                });
+                                setModalState(() {});
+                              },
+                            ),
+                            for (final extPath in widget.availableSeriesSubtitles)
+                              ChoiceChip(
+                                label: Text(p.basename(extPath)),
+                                selected: _activePrimarySubPath == extPath &&
+                                    _selectedEmbeddedPrimaryTrack == null &&
+                                    _primaryCues.isNotEmpty,
+                                onSelected: (_) async {
+                                  final raw = await SubtitleParser.readSubtitleFile(
+                                    File(extPath),
+                                  );
+                                  final parsed = SubtitleParser.parse(
+                                    raw,
+                                    fileName: extPath,
+                                  );
+                                  if (!mounted) return;
+                                  setState(() {
+                                    _activePrimarySubPath = extPath;
+                                    _selectedEmbeddedPrimaryTrack = null;
+                                    _primaryCues = parsed;
+                                    _preRetimeBackupCues = null;
+                                  });
+                                  setModalState(() {});
+                                  await _persistWatchProgress();
+                                },
+                              ),
+                            for (final t in _embeddedSubs.tracks)
+                              ChoiceChip(
+                                label: Text('MKV: ${t.displayLabel}'),
+                                selected: _selectedEmbeddedPrimaryTrack ==
+                                        t.trackNumber &&
+                                    _primaryCues.isNotEmpty,
+                                onSelected: (_) {
+                                  final cues =
+                                      _embeddedSubs.cuesByTrack[t.trackNumber] ??
+                                          const [];
+                                  setState(() {
+                                    _selectedEmbeddedPrimaryTrack = t.trackNumber;
+                                    _activePrimarySubPath = null;
+                                    _primaryCues = cues;
+                                  });
+                                  setModalState(() {});
+                                },
+                              ),
+                          ],
+                        ),
+                      ],
+
+                      if (_embeddedSubs.tracks.isNotEmpty) ...[
+                        const SizedBox(height: 16),
+                        const Text(
+                          'Reference / Peek English Track (Used for Auto-Retime)',
                           style: TextStyle(fontWeight: FontWeight.w600),
                         ),
                         const SizedBox(height: 8),
@@ -1173,21 +1284,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                               ChoiceChip(
                                 label: Text(t.displayLabel),
                                 selected: _selectedEmbeddedSecondaryTrack ==
-                                        t.trackNumber ||
-                                    _selectedEmbeddedPrimaryTrack == t.trackNumber,
+                                    t.trackNumber,
                                 onSelected: (_) {
                                   final cues =
                                       _embeddedSubs.cuesByTrack[t.trackNumber] ??
                                           const [];
                                   setState(() {
-                                    if (t.isJapanese &&
-                                        widget.episode.primarySubtitlePath == null) {
-                                      _selectedEmbeddedPrimaryTrack = t.trackNumber;
-                                      _primaryCues = cues;
-                                    } else {
-                                      _selectedEmbeddedSecondaryTrack = t.trackNumber;
-                                      _secondaryCues = cues;
-                                    }
+                                    _selectedEmbeddedSecondaryTrack =
+                                        t.trackNumber;
+                                    _secondaryCues = cues;
                                   });
                                   setModalState(() {});
                                 },

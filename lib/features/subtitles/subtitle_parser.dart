@@ -1,6 +1,67 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 import 'subtitle_models.dart';
 
 class SubtitleParser {
+  /// Reads a subtitle file resiliently across UTF-8, UTF-16 LE/BE (common on
+  /// Kitsunekko / Jimaku / Windows Notepad exports), and Latin1/malformed bytes
+  /// so `FileSystemException` never aborts subtitle loading.
+  static Future<String> readSubtitleFile(File file) async {
+    final bytes = await file.readAsBytes();
+    return decodeSubtitleBytes(bytes);
+  }
+
+  static String decodeSubtitleBytes(Uint8List bytes) {
+    if (bytes.isEmpty) return '';
+
+    // UTF-8 BOM
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xEF &&
+        bytes[1] == 0xBB &&
+        bytes[2] == 0xBF) {
+      return utf8.decode(bytes.sublist(3), allowMalformed: true);
+    }
+
+    // UTF-16 LE BOM (FF FE)
+    if (bytes.length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+      return _decodeUtf16Le(bytes.sublist(2));
+    }
+
+    // UTF-16 BE BOM (FE FF)
+    if (bytes.length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+      return _decodeUtf16Be(bytes.sublist(2));
+    }
+
+    // Heuristic for BOM-less UTF-16 LE (every odd ASCII byte == 0x00)
+    if (bytes.length >= 8 &&
+        bytes[1] == 0x00 &&
+        bytes[3] == 0x00 &&
+        bytes[0] != 0x00) {
+      return _decodeUtf16Le(bytes);
+    }
+
+    return utf8.decode(bytes, allowMalformed: true);
+  }
+
+  static String _decodeUtf16Le(Uint8List bytes) {
+    final len = bytes.length & ~1;
+    final codeUnits = Uint16List(len >> 1);
+    for (int i = 0; i < len; i += 2) {
+      codeUnits[i >> 1] = bytes[i] | (bytes[i + 1] << 8);
+    }
+    return String.fromCharCodes(codeUnits);
+  }
+
+  static String _decodeUtf16Be(Uint8List bytes) {
+    final len = bytes.length & ~1;
+    final codeUnits = Uint16List(len >> 1);
+    for (int i = 0; i < len; i += 2) {
+      codeUnits[i >> 1] = (bytes[i] << 8) | bytes[i + 1];
+    }
+    return String.fromCharCodes(codeUnits);
+  }
+
   /// Parses `.srt`, `.vtt`, or `.ass`/`.ssa` content into sorted [SubtitleCue]s.
   static List<SubtitleCue> parse(String content, {String? fileName}) {
     final trimmed = content.replaceFirst('\uFEFF', '').trimLeft();

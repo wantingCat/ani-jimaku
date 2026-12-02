@@ -8,12 +8,14 @@ class EmbeddedSubtitleTrackInfo {
   final String codecId;
   final String language;
   final String name;
+  final bool isZlibCompressed;
 
   const EmbeddedSubtitleTrackInfo({
     required this.trackNumber,
     required this.codecId,
     required this.language,
     required this.name,
+    this.isZlibCompressed = false,
   });
 
   bool get isTextTrack =>
@@ -113,8 +115,10 @@ class MkvSubtitleExtractor {
 
       int timestampScaleNs = 1000000; // Default 1ms per tick
       final tracks = <EmbeddedSubtitleTrackInfo>[];
-      final rawCues = <int, List<SubtitleCue>>{};
+      final segStartPos = raf.positionSync();
 
+      // Pass 1: Scan top-level Segment elements for Info & Tracks (fseek past Clusters in <2ms
+      // so even MKVs with Tracks written at the end of the file are found!)
       while (raf.positionSync() < segEnd) {
         final elemId = _readElementId(raf, segEnd);
         final elemSize = _readElementSize(raf, segEnd);
@@ -125,25 +129,42 @@ class MkvSubtitleExtractor {
             : (elemStart + elemSize).clamp(0, segEnd);
 
         if (elemId == 0x1549A966) {
-          // Info -> TimestampScale
           timestampScaleNs = _parseInfoScale(raf, elemEnd);
-        } else if (elemId == 0x1654AE6B) {
-          // Tracks
+        } else if (elemId == 0x1654AE6B && tracks.isEmpty) {
           tracks.addAll(_parseSubtitleTracks(raf, elemEnd));
-          for (final t in tracks) {
-            if (t.isTextTrack) rawCues[t.trackNumber] = <SubtitleCue>[];
-          }
-          // If no text subtitle tracks exist at all, stop immediately!
-          if (rawCues.isEmpty) {
-            break;
-          }
-        } else if (elemId == 0x1F43B675) {
-          // Cluster
-          if (rawCues.isNotEmpty) {
-            _parseCluster(raf, elemEnd, timestampScaleNs, rawCues);
-          }
+        }
+        if (elemSize < 0) break;
+        raf.setPositionSync(elemEnd);
+      }
+
+      final rawCues = <int, List<SubtitleCue>>{};
+      final zlibTracks = <int>{};
+      for (final t in tracks) {
+        if (t.isTextTrack) {
+          rawCues[t.trackNumber] = <SubtitleCue>[];
+          if (t.isZlibCompressed) zlibTracks.add(t.trackNumber);
+        }
+      }
+      if (rawCues.isEmpty) {
+        return const ExtractedMkvSubtitles(tracks: [], cuesByTrack: {});
+      }
+
+      // Pass 2: Extract subtitle blocks from Clusters
+      raf.setPositionSync(segStartPos);
+      while (raf.positionSync() < segEnd) {
+        final elemId = _readElementId(raf, segEnd);
+        final elemSize = _readElementSize(raf, segEnd);
+        if (elemId == null || elemSize == null) break;
+        final elemStart = raf.positionSync();
+        final elemEnd = elemSize < 0
+            ? segEnd
+            : (elemStart + elemSize).clamp(0, segEnd);
+
+        if (elemId == 0x1F43B675) {
+          _parseCluster(raf, elemEnd, timestampScaleNs, rawCues, zlibTracks);
         }
 
+        if (elemSize < 0) break;
         raf.setPositionSync(elemEnd);
       }
 
@@ -219,6 +240,7 @@ class MkvSubtitleExtractor {
         String lang = 'und';
         String langBcp = '';
         String name = '';
+        bool isZlib = false;
 
         while (raf.positionSync() < entryEnd) {
           final subId = _readElementId(raf, entryEnd);
@@ -238,6 +260,9 @@ class MkvSubtitleExtractor {
             langBcp = _readString(raf, subSz);
           } else if (subId == 0x536E && subSz <= 256) {
             name = _readString(raf, subSz);
+          } else if (subId == 0x6D80) {
+            // ContentEncodings -> check for zlib compression (ContentCompAlgo == 0)
+            isZlib = _checkZlibEncoding(raf, subEnd);
           }
           raf.setPositionSync(subEnd);
         }
@@ -250,6 +275,7 @@ class MkvSubtitleExtractor {
               codecId: codecId,
               language: langBcp.isNotEmpty ? langBcp : lang,
               name: name,
+              isZlibCompressed: isZlib,
             ),
           );
         }
@@ -259,11 +285,34 @@ class MkvSubtitleExtractor {
     return result;
   }
 
+  static bool _checkZlibEncoding(RandomAccessFile raf, int endPos) {
+    // Inside ContentEncodings (0x6D80) -> ContentEncoding (0x6240) -> ContentCompression (0x5034)
+    // If ContentCompression exists without ContentCompAlgo (0x4254), Matroska default is 0 (zlib)!
+    bool foundCompression = false;
+    int compAlgo = 0;
+    while (raf.positionSync() < endPos) {
+      final id = _readElementId(raf, endPos);
+      final sz = _readElementSize(raf, endPos);
+      if (id == null || sz == null || sz < 0) break;
+      final subEnd = raf.positionSync() + sz;
+      if (id == 0x6240 || id == 0x5034) {
+        if (id == 0x5034) foundCompression = true;
+        // Descend into master element
+        continue;
+      } else if (id == 0x4254 && sz <= 8) {
+        compAlgo = _readUint(raf, sz);
+      }
+      raf.setPositionSync(subEnd);
+    }
+    return foundCompression && compAlgo == 0;
+  }
+
   static void _parseCluster(
     RandomAccessFile raf,
     int clusterEnd,
     int scaleNs,
     Map<int, List<SubtitleCue>> cuesOut,
+    Set<int> zlibTracks,
   ) {
     int clusterTimeTicks = 0;
 
@@ -281,7 +330,15 @@ class MkvSubtitleExtractor {
         clusterTimeTicks = _readUint(raf, sz);
       } else if (id == 0xA3 && sz > 4) {
         // SimpleBlock
-        _inspectBlock(raf, elemEnd, clusterTimeTicks, 0, scaleNs, cuesOut);
+        _inspectBlock(
+          raf,
+          elemEnd,
+          clusterTimeTicks,
+          0,
+          scaleNs,
+          cuesOut,
+          zlibTracks,
+        );
       } else if (id == 0xA0 && sz > 4) {
         // BlockGroup (contains Block 0xA1 + BlockDuration 0x9B)
         int? blockPos;
@@ -311,6 +368,7 @@ class MkvSubtitleExtractor {
             blockDurationTicks,
             scaleNs,
             cuesOut,
+            zlibTracks,
           );
         }
       }
@@ -326,6 +384,7 @@ class MkvSubtitleExtractor {
     int durationTicks,
     int scaleNs,
     Map<int, List<SubtitleCue>> cuesOut,
+    Set<int> zlibTracks,
   ) {
     final trackNum = _readElementSize(raf, blockEnd);
     if (trackNum == null || !cuesOut.containsKey(trackNum)) {
@@ -339,7 +398,13 @@ class MkvSubtitleExtractor {
 
     final payloadLen = blockEnd - raf.positionSync();
     if (payloadLen <= 0 || payloadLen > 65536) return;
-    final bytes = raf.readSync(payloadLen);
+    List<int> bytes = raf.readSync(payloadLen);
+    if (zlibTracks.contains(trackNum) ||
+        (bytes.length >= 2 && bytes[0] == 0x78 && (bytes[1] == 0x9C || bytes[1] == 0xDA || bytes[1] == 0x01))) {
+      try {
+        bytes = zlib.decode(bytes);
+      } catch (_) {}
+    }
     final rawStr = utf8.decode(bytes, allowMalformed: true).replaceAll('\x00', '').trim();
     if (rawStr.isEmpty) return;
 
