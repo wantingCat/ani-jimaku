@@ -60,11 +60,13 @@ jobs:
 
           # 2. Compile AltStore's exact ldid fork (commit 6a6a92de) and dry-run re-signing
           #    on a copy of Runner.app to 100% guarantee AltStore / SideStore installation!
+          set -euo pipefail
           git clone --quiet https://github.com/rileytestut/ldid.git /tmp/altstore-ldid-src
           git -C /tmp/altstore-ldid-src checkout --quiet 6a6a92de56ae2110e4d6f292b315df0f586d6af5
-          clang++ -O2 -std=c++11 -DLDID_NOSMIME -DLDID_NOPLIST -I/tmp/altstore-ldid-src \
+          clang++ -O2 -w -std=c++11 -DLDID_NOSMIME -DLDID_NOPLIST \
+            -DNID_sha1=64 -DNID_sha256=672 -I/tmp/altstore-ldid-src \
             -c /tmp/altstore-ldid-src/ldid.cpp -o /tmp/ldid.o
-          clang -O2 -c /tmp/altstore-ldid-src/lookup2.c -o /tmp/lookup2.o
+          clang -O2 -w -c /tmp/altstore-ldid-src/lookup2.c -o /tmp/lookup2.o
           clang++ -O2 /tmp/ldid.o /tmp/lookup2.o \
             -framework CoreFoundation -framework Security \
             -o /tmp/altstore-ldid
