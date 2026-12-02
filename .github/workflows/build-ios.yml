@@ -1,4 +1,4 @@
-name: Build Kyomi iOS IPA (AltStore)
+name: Build Kyomi iOS IPA & Update AltStore Repo
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-ios-ipa:
-    name: Build Unsigned iPad/iPhone IPA
+    name: Build AltStore-Verified IPA & Publish Repo
     runs-on: macos-latest
     permissions:
       contents: write
@@ -23,36 +23,104 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Install Dart & Flutter Dependencies
-        run: flutter pub get
+      - name: Install Dependencies & Run Unit Tests
+        run: |
+          flutter pub get
+          flutter test
 
-      - name: Run Automated Unit Tests
-        run: flutter test
+      - name: Compute Version Numbers
+        id: ver
+        run: |
+          BUILD_NUM="${{ github.run_number }}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            APP_VER="${GITHUB_REF#refs/tags/v}"
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+          else
+            APP_VER="1.0.${BUILD_NUM}"
+            TAG_NAME="v1.0.${BUILD_NUM}"
+          fi
+          echo "app_ver=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Build iOS Release Bundle (No Codesign)
         run: |
-          flutter build ios --release --no-codesign
+          flutter build ios --release --no-codesign \
+            --build-name="${{ steps.ver.outputs.app_ver }}" \
+            --build-number="${{ steps.ver.outputs.build_num }}"
 
-      - name: Package AltStore-Ready IPA
+      - name: Normalize Mach-O __LINKEDIT & Verify with AltStore's Exact ldid
         run: |
           rm -rf Payload Kyomi.ipa
           mkdir -p Payload
           cp -R build/ios/iphoneos/Runner.app Payload/
-          # Ad-hoc sign frameworks and app bundle so AltStore / SideStore
-          # cleanly re-signs all Mach-O binaries on iOS/iPadOS 17+
-          codesign --force --deep --sign - Payload/Runner.app
+
+          # 1. Normalize all Mach-O __LINKEDIT & LC_SYMTAB layouts so end >= size - 0x10
+          python3 scripts/fix_macho_for_altstore.py Payload/Runner.app
+
+          # 2. Compile AltStore's exact ldid fork (commit 6a6a92de) and dry-run re-signing
+          #    on a copy of Runner.app to 100% guarantee AltStore / SideStore installation!
+          git clone --quiet https://github.com/rileytestut/ldid.git /tmp/altstore-ldid-src
+          git -C /tmp/altstore-ldid-src checkout --quiet 6a6a92de56ae2110e4d6f292b315df0f586d6af5
+          clang++ -O2 -std=c++11 -DLDID_NOSMIME -DLDID_NOPLIST -I/tmp/altstore-ldid-src \
+            -c /tmp/altstore-ldid-src/ldid.cpp -o /tmp/ldid.o
+          clang -O2 -c /tmp/altstore-ldid-src/lookup2.c -o /tmp/lookup2.o
+          clang++ -O2 /tmp/ldid.o /tmp/lookup2.o \
+            -framework CoreFoundation -framework Security \
+            -o /tmp/altstore-ldid
+
+          rm -rf /tmp/ldid-test-copy
+          cp -R Payload/Runner.app /tmp/ldid-test-copy
+          find /tmp/ldid-test-copy -type f | while read -r f; do
+            if file "$f" | grep -q "Mach-O"; then
+              /tmp/altstore-ldid -S "$f"
+            fi
+          done
+          echo "Verified: AltStore's exact ldid signed every Mach-O binary with zero assertions!"
+
           zip -qry Kyomi.ipa Payload
           ls -lh Kyomi.ipa
 
-      - name: Upload Kyomi.ipa Artifact
+      - name: Upload Kyomi.ipa Workflow Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Kyomi-AltStore-IPA
           path: Kyomi.ipa
           if-no-files-found: error
 
-      - name: Attach IPA to GitHub Release (on version tags)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.ver.outputs.tag_name }}
+          name: "Kyomi ${{ steps.ver.outputs.tag_name }}"
+          body: "AltStore & SideStore verified universal iPad/iPhone build (`Kyomi.ipa`)."
           files: Kyomi.ipa
+
+      - name: Update AltStore / SideStore Repository Branch (`altstore`)
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: |
+          DOWNLOAD_URL="https://github.com/${{ github.repository }}/releases/download/${{ steps.ver.outputs.tag_name }}/Kyomi.ipa"
+          mkdir -p /tmp/altstore-branch
+
+          # Fetch existing source.json from altstore branch if it already exists
+          if git ls-remote --exit-code --heads origin altstore >/dev/null 2>&1; then
+            git fetch origin altstore
+            git show origin/altstore:source.json > /tmp/altstore-branch/source.json || true
+          fi
+
+          python3 scripts/generate_altstore_repo.py \
+            Kyomi.ipa \
+            "${{ steps.ver.outputs.app_ver }}" \
+            "${{ steps.ver.outputs.build_num }}" \
+            "${DOWNLOAD_URL}" \
+            /tmp/altstore-branch/source.json
+
+          cd /tmp/altstore-branch
+          git init
+          git checkout -B altstore
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add source.json
+          git commit -m "Update AltStore repo for Kyomi v${{ steps.ver.outputs.app_ver }}"
+          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" altstore

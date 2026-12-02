@@ -8,18 +8,20 @@
 - **1-Tap Auto-Retime Subtitles:** Extracts embedded synced English subtitle tracks directly from `.mkv` containers and runs `alass`-style piecewise dynamic programming alignment to fix both constant shifts and mid-episode TV commercial breaks in `< 100 ms`.
 - **Wi-Fi Drag & Drop Browser Server:** Start the built-in server (`http://<ipad-ip>:8080`) and batch-drop `.mkv` videos, `.srt`/`.ass` subtitles (auto-paired by episode number), and Yomitan `.zip` dictionaries straight from your PC browser.
 
-## Building & Sideloading on iPad / iPhone via AltStore
+## Installing on iPad / iPhone (AltStore & SideStore)
 
-### Option 1: Download Prebuilt `.ipa`
-1. Go to the [**Actions**](https://github.com/wantingCat/ani-jimaku/actions) tab (or [**Releases**](https://github.com/wantingCat/ani-jimaku/releases)) and download **`Kyomi-AltStore-IPA`**.
-2. Unzip it to get **`Kyomi.ipa`**, transfer it to your iPad/iPhone, and open it in **AltStore** or **SideStore** (`My Apps` → `+` → select `Kyomi.ipa`).
+### Option 1: Add the Official AltStore / SideStore Repo (Recommended — Auto-Updates!)
+Add this source URL in **AltStore** (`Sources` → `+`) or **SideStore** (`Sources` → `+`):
 
-### Option 2: Fork / Push Your Own Build
-1. Push to GitHub (`main` branch):
-   ```bash
-   git push -u origin main
-   ```
-2. GitHub Actions (`macos-latest`) automatically runs tests and builds `Kyomi.ipa` in ~8 minutes.
+```text
+https://raw.githubusercontent.com/wantingCat/ani-jimaku/altstore/source.json
+```
+
+Once added, install **Kyomi** directly from the Browse/Sources tab — future updates appear automatically inside AltStore!
+
+### Option 2: Direct `.ipa` Download
+1. Download **`Kyomi.ipa`** from the latest [**GitHub Release**](https://github.com/wantingCat/ani-jimaku/releases/latest) (or **`Kyomi-AltStore-IPA`** from [**Actions**](https://github.com/wantingCat/ani-jimaku/actions)).
+2. Open `Kyomi.ipa` in **AltStore** or **SideStore** (`My Apps` → `+` → select `Kyomi.ipa`).
 
 ## License
 MIT License — see [LICENSE](LICENSE).
