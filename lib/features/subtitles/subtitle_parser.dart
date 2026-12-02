@@ -4,9 +4,8 @@ import 'dart:typed_data';
 import 'subtitle_models.dart';
 
 class SubtitleParser {
-  /// Reads a subtitle file resiliently across UTF-8, UTF-16 LE/BE (common on
-  /// Kitsunekko / Jimaku / Windows Notepad exports), and Latin1/malformed bytes
-  /// so `FileSystemException` never aborts subtitle loading.
+  /// Reads a subtitle file resiliently across UTF-8, UTF-16 LE/BE, and
+  /// malformed byte sequences so `FileSystemException` never aborts loading.
   static Future<String> readSubtitleFile(File file) async {
     final bytes = await file.readAsBytes();
     return decodeSubtitleBytes(bytes);
@@ -33,12 +32,14 @@ class SubtitleParser {
       return _decodeUtf16Be(bytes.sublist(2));
     }
 
-    // Heuristic for BOM-less UTF-16 LE (every odd ASCII byte == 0x00)
-    if (bytes.length >= 8 &&
-        bytes[1] == 0x00 &&
-        bytes[3] == 0x00 &&
-        bytes[0] != 0x00) {
-      return _decodeUtf16Le(bytes);
+    // Heuristic for BOM-less UTF-16 LE / BE
+    if (bytes.length >= 8) {
+      if (bytes[1] == 0x00 && bytes[3] == 0x00 && bytes[0] != 0x00) {
+        return _decodeUtf16Le(bytes);
+      }
+      if (bytes[0] == 0x00 && bytes[2] == 0x00 && bytes[1] != 0x00) {
+        return _decodeUtf16Be(bytes);
+      }
     }
 
     return utf8.decode(bytes, allowMalformed: true);
@@ -63,17 +64,25 @@ class SubtitleParser {
   }
 
   /// Parses `.srt`, `.vtt`, or `.ass`/`.ssa` content into sorted [SubtitleCue]s.
+  /// Ported directly from Kura's `src-tauri/src/subtitles.rs` line-by-line
+  /// scanner so real-world Jimaku / Kitsunekko / Netflix files with 1–3 digit
+  /// milliseconds, WebVTT headers, cue settings, or missing blank lines parse 100%.
   static List<SubtitleCue> parse(String content, {String? fileName}) {
-    final trimmed = content.replaceFirst('\uFEFF', '').trimLeft();
+    final cleaned = content.replaceFirst('\uFEFF', '');
     final lowerName = (fileName ?? '').toLowerCase();
 
-    if (lowerName.endsWith('.ass') ||
+    final looksLikeAss = lowerName.endsWith('.ass') ||
         lowerName.endsWith('.ssa') ||
-        trimmed.contains('[Script Info]') ||
-        trimmed.contains('[Events]')) {
-      return _parseAss(trimmed);
+        cleaned.contains('[Script Info]') ||
+        cleaned.contains('[Events]') ||
+        RegExp(r'^\s*Dialogue\s*:', multiLine: true, caseSensitive: false)
+            .hasMatch(cleaned);
+
+    if (looksLikeAss) {
+      final assCues = _parseAss(cleaned);
+      if (assCues.isNotEmpty) return assCues;
     }
-    return _parseSrtOrVtt(trimmed);
+    return _parseSrtOrVttLineByLine(cleaned);
   }
 
   /// Exports a list of [SubtitleCue]s back to `.srt` format (e.g. after Auto-Retime).
@@ -101,46 +110,100 @@ class SubtitleParser {
         '${milli.toString().padLeft(3, '0')}';
   }
 
-  static List<SubtitleCue> _parseSrtOrVtt(String text) {
-    final normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-    final blocks = normalized.split(RegExp(r'\n\s*\n'));
+  /// Parses `HH:MM:SS,mmm`, `HH:MM:SS.mmm`, `MM:SS.mmm`, `HH:MM:SS.m` (1–3 digits),
+  /// or `HH:MM:SS` (0 fractional digits), ignoring trailing cue attributes/notes.
+  static int? parseSrtVttTimestamp(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty) return null;
+    final parts = s.split(':');
+    int h = 0;
+    int m = 0;
+    String secPart;
+
+    if (parts.length == 3) {
+      final ph = int.tryParse(parts[0].trim());
+      final pm = int.tryParse(parts[1].trim());
+      if (ph == null || pm == null) return null;
+      h = ph;
+      m = pm;
+      secPart = parts[2].trim();
+    } else if (parts.length == 2) {
+      final pm = int.tryParse(parts[0].trim());
+      if (pm == null) return null;
+      m = pm;
+      secPart = parts[1].trim();
+    } else {
+      return null;
+    }
+
+    final sepMatch = RegExp(r'^(\d+)(?:[,.](\d+))?').firstMatch(secPart);
+    if (sepMatch == null) return null;
+    final sec = int.tryParse(sepMatch.group(1)!);
+    if (sec == null) return null;
+
+    int msNorm = 0;
+    final frac = sepMatch.group(2);
+    if (frac != null && frac.isNotEmpty) {
+      final digits = frac.length > 3 ? frac.substring(0, 3) : frac;
+      final parsedFrac = int.tryParse(digits) ?? 0;
+      if (digits.length == 1) {
+        msNorm = parsedFrac * 100;
+      } else if (digits.length == 2) {
+        msNorm = parsedFrac * 10;
+      } else {
+        msNorm = parsedFrac;
+      }
+    }
+
+    return h * 3600000 + m * 60000 + sec * 1000 + msNorm;
+  }
+
+  /// Line-by-line `-->` scanner ported from Kura (`subtitles.rs`).
+  static List<SubtitleCue> _parseSrtOrVttLineByLine(String text) {
+    final lines = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
     final cues = <SubtitleCue>[];
-    final timeRe = RegExp(
-      r'(\d{1,2}:)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}:)?(\d{2}):(\d{2})[,.](\d{3})',
-    );
-
     int idx = 0;
-    for (final block in blocks) {
-      final lines = block.split('\n').map((l) => l.trim()).toList();
-      if (lines.isEmpty || lines.first.startsWith('WEBVTT')) continue;
+    int i = 0;
 
-      int timeLineIdx = -1;
-      RegExpMatch? match;
-      for (int i = 0; i < lines.length && i < 3; i++) {
-        match = timeRe.firstMatch(lines[i]);
-        if (match != null) {
-          timeLineIdx = i;
+    while (i < lines.length) {
+      final line = lines[i];
+      i++;
+      final arrowIdx = line.indexOf('-->');
+      if (arrowIdx == -1) continue;
+
+      final left = line.substring(0, arrowIdx).trim();
+      final rightFull = line.substring(arrowIdx + 3).trim();
+      final rightTimeToken = rightFull.split(RegExp(r'\s+')).first;
+
+      final startMs = parseSrtVttTimestamp(left);
+      final endMs = parseSrtVttTimestamp(rightTimeToken);
+      if (startMs == null || endMs == null || endMs <= startMs) {
+        continue;
+      }
+
+      final textLines = <String>[];
+      while (i < lines.length) {
+        final peek = lines[i];
+        final peekTrim = peek.trim();
+        if (peekTrim.isEmpty || peek.contains('-->')) {
           break;
         }
+        // If single-newline SRT has a bare cue sequence number right before a timestamp line, stop!
+        if (RegExp(r'^\d+$').hasMatch(peekTrim) &&
+            i + 1 < lines.length &&
+            lines[i + 1].contains('-->')) {
+          break;
+        }
+        textLines.add(peekTrim);
+        i++;
       }
-      if (timeLineIdx == -1 || match == null) continue;
 
-      final startMs = _hmsToMs(
-        match.group(1),
-        match.group(2)!,
-        match.group(3)!,
-        match.group(4)!,
-      );
-      final endMs = _hmsToMs(
-        match.group(5),
-        match.group(6)!,
-        match.group(7)!,
-        match.group(8)!,
-      );
-      if (endMs <= startMs) continue;
-
-      final textLines = lines.sublist(timeLineIdx + 1).where((l) => l.isNotEmpty);
-      final raw = textLines.join('\n').trim();
+      final raw = textLines
+          .join('\n')
+          .replaceAll(r'\N', '\n')
+          .replaceAll(r'\n', '\n')
+          .replaceAll(r'\h', ' ')
+          .trim();
       if (raw.isEmpty) continue;
 
       final plain = stripFormatting(raw);
@@ -160,12 +223,11 @@ class SubtitleParser {
     }
 
     cues.sort((a, b) => a.startMs.compareTo(b.startMs));
-    return cues;
+    return _reindexCues(cues);
   }
 
   static List<SubtitleCue> _parseAss(String text) {
     final lines = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
-    bool inEvents = false;
     List<String> formatCols = [
       'layer',
       'start',
@@ -184,6 +246,8 @@ class SubtitleParser {
     int styleCol = 3;
     int effectCol = 8;
     int textCol = 9;
+    bool inEvents = false;
+    bool sawSections = false;
 
     final cues = <SubtitleCue>[];
     int idx = 0;
@@ -193,22 +257,29 @@ class SubtitleParser {
       if (line.isEmpty || line.startsWith(';')) continue;
 
       if (line.startsWith('[') && line.endsWith(']')) {
-        inEvents = line.toLowerCase() == '[events]';
+        sawSections = true;
+        inEvents = line.toLowerCase().contains('events');
         continue;
       }
-      if (!inEvents) continue;
 
-      if (line.toLowerCase().startsWith('format:')) {
-        formatCols = line
+      if (sawSections && !inEvents && !line.toLowerCase().startsWith('dialogue:')) {
+        continue;
+      }
+
+      if (line.toLowerCase().startsWith('format:') && (inEvents || !sawSections)) {
+        final cols = line
             .substring(7)
             .split(',')
             .map((s) => s.trim().toLowerCase())
             .toList();
-        startCol = formatCols.indexOf('start');
-        endCol = formatCols.indexOf('end');
-        styleCol = formatCols.indexOf('style');
-        effectCol = formatCols.indexOf('effect');
-        textCol = formatCols.indexOf('text');
+        if (cols.contains('start') && cols.contains('end') && cols.contains('text')) {
+          formatCols = cols;
+          startCol = formatCols.indexOf('start');
+          endCol = formatCols.indexOf('end');
+          styleCol = formatCols.indexOf('style');
+          effectCol = formatCols.indexOf('effect');
+          textCol = formatCols.indexOf('text');
+        }
         continue;
       }
 
@@ -235,7 +306,10 @@ class SubtitleParser {
       final rawDialogue = parts[textCol];
 
       // Skip vector drawing commands {\p1}...
-      if (RegExp(r'\{\\[^}]*\\p[1-9]').hasMatch(rawDialogue)) continue;
+      if (RegExp(r'\{\\[^}]*\\p[1-9]').hasMatch(rawDialogue) ||
+          rawDialogue.contains(r'\p1')) {
+        continue;
+      }
 
       final hasPosTag =
           RegExp(r'\{\\[^}]*\\(pos|move|org)\(').hasMatch(rawDialogue);
@@ -273,7 +347,21 @@ class SubtitleParser {
     }
 
     cues.sort((a, b) => a.startMs.compareTo(b.startMs));
-    return _mergeSimultaneousIdenticalCues(cues);
+    return _reindexCues(_mergeSimultaneousIdenticalCues(cues));
+  }
+
+  static List<SubtitleCue> _reindexCues(List<SubtitleCue> cues) {
+    return [
+      for (int i = 0; i < cues.length; i++)
+        SubtitleCue(
+          index: i,
+          startMs: cues[i].startMs,
+          endMs: cues[i].endMs,
+          rawText: cues[i].rawText,
+          plainText: cues[i].plainText,
+          isSignOrSong: cues[i].isSignOrSong,
+        ),
+    ];
   }
 
   static List<SubtitleCue> _mergeSimultaneousIdenticalCues(
@@ -314,26 +402,7 @@ class SubtitleParser {
   }
 
   static int? _parseAssTime(String raw) {
-    final m = RegExp(r'^(\d+):(\d{2}):(\d{2})\.(\d{1,3})$').firstMatch(raw.trim());
-    if (m == null) return null;
-    final h = int.parse(m.group(1)!);
-    final min = int.parse(m.group(2)!);
-    final sec = int.parse(m.group(3)!);
-    final fracStr = m.group(4)!;
-    final ms = fracStr.length == 2
-        ? int.parse(fracStr) * 10
-        : int.parse(fracStr.padRight(3, '0'));
-    return h * 3600000 + min * 60000 + sec * 1000 + ms;
-  }
-
-  static int _hmsToMs(String? hGroup, String mStr, String sStr, String msStr) {
-    final h = hGroup == null
-        ? 0
-        : int.parse(hGroup.replaceAll(':', '').trim());
-    final m = int.parse(mStr);
-    final s = int.parse(sStr);
-    final ms = int.parse(msStr);
-    return h * 3600000 + m * 60000 + s * 1000 + ms;
+    return parseSrtVttTimestamp(raw);
   }
 
   static String stripFormatting(String raw) {
@@ -349,7 +418,8 @@ class SubtitleParser {
   /// 1. Converts `<ruby>魔法<rt>まほう</rt></ruby>` and inline `魔法（まほう）` / `魔法(まほう)`
   ///    into [RubyToken]s while keeping `cleanText` strictly `魔法` so Yomitan
   ///    scans unbroken surface kanji.
-  /// 2. Optionally strips closed-caption sound effects like `[ドアが開く音]` or `（爆発音）`.
+  /// 2. Optionally strips closed-caption sound effects like `[ドアが開く音]` without
+  ///    accidentally wiping parenthesized spoken dialogue!
   static ParsedJapaneseLine parseJapaneseCue(
     String rawText, {
     bool filterSoundEffects = true,
@@ -363,17 +433,14 @@ class SubtitleParser {
       RegExp(r'<ruby>\s*([^<]+?)\s*<rt>\s*([^<]+?)\s*</rt>\s*</ruby>'),
       (m) => '\uE000${m.group(1)}\uE001${m.group(2)}\uE002',
     );
-    // Strip remaining HTML tags like <i>, <b>, <font>
     working = working.replaceAll(RegExp(r'<[^>]+>'), '');
 
     if (filterSoundEffects) {
-      // Remove full-width/half-width bracketed sound cues: ［ドアが開く音］, [効果音]
+      // Remove bracketed sound effects like ［ドアが開く音］, [爆発音]
       working = working.replaceAll(RegExp(r'[\[［][^\]］]{1,24}[\]］]'), '');
     }
 
     // Convert inline broadcast furigana: KanjiSpan followed immediately by (kana) or （かな）
-    // Only matches when parentheses contain purely hiragana/katakana/prolonged mark
-    // so speaker tags with kanji or punctuation aren't misread as furigana.
     final inlineRubyRe = RegExp(
       r'([一-龯々ヶ〆]+)[（(]([ぁ-んァ-ヶー]+)[）)]',
     );
@@ -383,10 +450,10 @@ class SubtitleParser {
     );
 
     if (filterSoundEffects) {
-      // Strip leading speaker tags at start of line e.g. （フリーレン） or (アイゼン)
-      working = working.replaceAll(
-        RegExp(r'^\s*[（(][ァ-ヶー一-龯々]{1,12}[）)]\s*', multiLine: true),
-        '',
+      // Only strip leading speaker tag `（フリーレン）` when more dialogue text follows on that line!
+      working = working.replaceAllMapped(
+        RegExp(r'^(\s*)[（(][ァ-ヶー一-龯々]{1,12}[）)]\s*(?=\S)', multiLine: true),
+        (m) => m.group(1) ?? '',
       );
     }
 

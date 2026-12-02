@@ -2,25 +2,41 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 
 class KyomiColors {
-  static const Color bgDeep = Color(0xFF0A0B0F);
-  static const Color bgSurface = Color(0xFF13151C);
-  static const Color bgElevated = Color(0xFF1B1E28);
-  static const Color bgHover = Color(0xFF242836);
+  // Kura Tokyo Night (蔵 · 東京ナイト) surface hierarchy
+  static const Color bgDeep = Color(0xFF0B0D14);
+  static const Color bgAbyss = Color(0xFF080910);
+  static const Color bgSurface = Color(0xFF12141F);
+  static const Color bgElevated = Color(0xFF181B29);
+  static const Color bgHover = Color(0xFF222537);
 
-  static const Color borderSubtle = Color(0xFF262A38);
-  static const Color glassBorder = Color(0x33FFFFFF);
-  static const Color glassTint = Color(0xD4101218); // ~83% smoked charcoal
+  static const Color borderSubtle = Color(0xFF222638);
+  static const Color glassBorder = Color(0x2EFFFFFF);
+  static const Color glassTint = Color(0xD80D0F18); // ~85% smoked Tokyo Night
 
-  static const Color textPrimary = Color(0xFFF5F4F0);
-  static const Color textSecondary = Color(0xFFA7AEBE);
-  static const Color textMuted = Color(0xFF6B7284);
+  static const Color textPrimary = Color(0xFFF3F4F8);
+  static const Color textSecondary = Color(0xFFA2A9BE);
+  static const Color textMuted = Color(0xFF687089);
 
-  static const Color accent = Color(0xFF7B93FF);
-  static const Color accentSoft = Color(0x267B93FF);
+  static const Color accent = Color(0xFFA78BFA); // Tokyo Night Violet
+  static const Color accentBright = Color(0xFF8B5CF6);
+  static const Color accentPink = Color(0xFFF472B6);
+  static const Color accentSoft = Color(0x288B5CF6);
   static const Color highlightGold = Color(0xFFFFD166);
   static const Color pitchAccent = Color(0xFFFF6B7A);
   static const Color freqGreen = Color(0xFF4ADE80);
   static const Color danger = Color(0xFFEF5350);
+
+  static const LinearGradient ctaGradient = LinearGradient(
+    colors: [Color(0xFF7C3AED), Color(0xFFBE185D)],
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+  );
+
+  static const LinearGradient progressGradient = LinearGradient(
+    colors: [Color(0xFF8B5CF6), Color(0xFFF472B6)],
+    begin: Alignment.centerLeft,
+    end: Alignment.centerRight,
+  );
 }
 
 class KyomiTheme {
@@ -61,7 +77,7 @@ class KyomiTheme {
         centerTitle: false,
       ),
       navigationRailTheme: const NavigationRailThemeData(
-        backgroundColor: KyomiColors.bgSurface,
+        backgroundColor: KyomiColors.bgAbyss,
         selectedIconTheme: IconThemeData(color: KyomiColors.accent),
         unselectedIconTheme: IconThemeData(color: KyomiColors.textMuted),
         selectedLabelTextStyle: TextStyle(
@@ -76,7 +92,7 @@ class KyomiTheme {
         indicatorColor: KyomiColors.accentSoft,
       ),
       navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: KyomiColors.bgSurface,
+        backgroundColor: KyomiColors.bgAbyss,
         indicatorColor: KyomiColors.accentSoft,
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
@@ -91,6 +107,70 @@ class KyomiTheme {
         activeTrackColor: KyomiColors.accent,
         thumbColor: Colors.white,
         inactiveTrackColor: Color(0x44FFFFFF),
+      ),
+    );
+  }
+}
+
+/// Signature Kura Tokyo Night Violet -> Pink primary CTA pill button.
+class GradientCtaButton extends StatelessWidget {
+  final VoidCallback? onPressed;
+  final IconData icon;
+  final String label;
+  final EdgeInsetsGeometry padding;
+
+  const GradientCtaButton({
+    super.key,
+    required this.onPressed,
+    required this.icon,
+    required this.label,
+    this.padding = const EdgeInsets.symmetric(horizontal: 20, vertical: 11),
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(99),
+      child: InkWell(
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(99),
+        child: Ink(
+          padding: padding,
+          decoration: BoxDecoration(
+            gradient: onPressed != null
+                ? KyomiColors.ctaGradient
+                : const LinearGradient(
+                    colors: [Color(0xFF2B2E42), Color(0xFF2B2E42)],
+                  ),
+            borderRadius: BorderRadius.circular(99),
+            boxShadow: onPressed != null
+                ? const [
+                    BoxShadow(
+                      color: Color(0x557C3AED),
+                      blurRadius: 18,
+                      offset: Offset(0, 6),
+                    ),
+                  ]
+                : null,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 20, color: Colors.white),
+              const SizedBox(width: 7),
+              Text(
+                label,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.2,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

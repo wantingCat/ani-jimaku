@@ -325,25 +325,53 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     if (cues.isEmpty) return null;
     int lo = 0;
     int hi = cues.length - 1;
-    SubtitleCue? candidate;
+    int lastStarted = -1;
     while (lo <= hi) {
       final mid = (lo + hi) >> 1;
       if (cues[mid].startMs <= timeMs) {
-        candidate = cues[mid];
+        lastStarted = mid;
         lo = mid + 1;
       } else {
         hi = mid - 1;
       }
     }
-    if (candidate != null && timeMs <= candidate.endMs) {
-      return candidate;
+    if (lastStarted < 0) return null;
+
+    // Scan recent cues to capture simultaneous spoken lines or overlapping ASS sign layers
+    final active = <SubtitleCue>[];
+    final minScanIdx = (lastStarted - 45).clamp(0, lastStarted);
+    for (int i = minScanIdx; i <= lastStarted; i++) {
+      final c = cues[i];
+      if (c.startMs <= timeMs && timeMs <= c.endMs) {
+        active.add(c);
+      }
     }
-    // Also check 1 cue back in case overlapping dialogue lines exist
-    if (lo >= 2) {
-      final prev = cues[lo - 2];
-      if (prev.startMs <= timeMs && timeMs <= prev.endMs) return prev;
+    if (active.isEmpty) return null;
+    if (active.length == 1) return active.first;
+
+    // Prioritize spoken dialogue cues over positioned ASS signs/karaoke
+    final dialogueOnly = active.where((c) => !c.isSignOrSong).toList();
+    final chosen = dialogueOnly.isNotEmpty
+        ? dialogueOnly
+        : active.take(2).toList();
+
+    final seenPlain = <String>{};
+    final unique = <SubtitleCue>[];
+    for (final c in chosen) {
+      if (seenPlain.add(c.plainText.trim())) {
+        unique.add(c);
+      }
     }
-    return null;
+    if (unique.length == 1) return unique.first;
+
+    return SubtitleCue(
+      index: unique.last.index,
+      startMs: unique.first.startMs,
+      endMs: unique.last.endMs,
+      rawText: unique.map((c) => c.rawText).join('\n'),
+      plainText: unique.map((c) => c.plainText).join('\n'),
+      isSignOrSong: unique.every((c) => c.isSignOrSong),
+    );
   }
 
   void _jumpRelativeSubtitleLine(int delta) {
@@ -509,6 +537,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     final content = await SubtitleParser.readSubtitleFile(File(persistentPath));
     final parsed = SubtitleParser.parse(content, fileName: persistentPath);
     if (!mounted) return;
+    if (parsed.isEmpty) {
+      _showToast(
+        'No readable subtitle timings found in ${p.basename(persistentPath)}',
+      );
+      return;
+    }
     setState(() {
       _activePrimarySubPath = persistentPath;
       _selectedEmbeddedPrimaryTrack = null;
@@ -624,6 +658,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
             primaryCue: activePrimary,
             secondaryCue: activeSecondary,
             showSecondary: _showEnglishSecondary,
+            hudVisible: _hudVisible,
             config: _subStyle,
             highlightedStart: _highlightStart,
             highlightedEnd: _highlightEnd,
@@ -1201,9 +1236,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                           _embeddedSubs.tracks.isNotEmpty ||
                           _primaryCues.isNotEmpty) ...[
                         const Divider(height: 24),
-                        const Text(
-                          'Primary Subtitle Track (Main Cinema Display)',
-                          style: TextStyle(fontWeight: FontWeight.w600),
+                        Text(
+                          'Primary Subtitle Track (${_primaryCues.length} lines active)',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                         const SizedBox(height: 8),
                         Wrap(

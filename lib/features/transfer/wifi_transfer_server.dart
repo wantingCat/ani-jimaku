@@ -315,8 +315,12 @@ class WifiTransferServer {
       return Response.forbidden('Path outside Media directory');
     }
     final f = File(normalizedTarget);
+    final parentDir = f.parent;
     if (await f.exists()) {
       await f.delete();
+    }
+    if (parentDir.path != mediaRoot.path) {
+      await LibraryRepository.cleanupSeriesFolderIfEmpty(parentDir);
     }
     onLibraryChanged.notify();
     return Response.ok(

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -11,11 +12,14 @@ import 'package:kyomi/features/dictionary/pitch_accent_widget.dart';
 import 'package:kyomi/features/dictionary/yomitan_importer.dart';
 import 'package:kyomi/features/dictionary/yomitan_lookup_service.dart';
 import 'package:kyomi/features/library/episode_matcher.dart';
+import 'package:kyomi/features/library/library_repository.dart';
+import 'package:kyomi/features/library/series_metadata_service.dart';
 import 'package:kyomi/features/subtitles/subtitle_models.dart';
 import 'package:kyomi/features/subtitles/subtitle_parser.dart';
 import 'package:kyomi/features/subtitles/subtitle_retimer.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
 
@@ -75,6 +79,48 @@ Dialogue: 0,0:00:03.00,0:00:06.00,Signs,,0,0,0,,{\\pos(640,120)}中央諸国
       expect(cues[0].isSignOrSong, isFalse);
       expect(cues[1].plainText, '中央諸国');
       expect(cues[1].isSignOrSong, isTrue);
+    });
+
+    test('parses WebVTT headers, 1-2 digit ms, single-newline SRT, and UTF-16 LE BOM', () {
+      const trickyVtt = '''WEBVTT
+Kind: captions
+Language: ja
+00:01.5 --> 00:04.25 align:middle line:84%
+（心の声）
+やっと会えたね''';
+      final vttCues = SubtitleParser.parse(trickyVtt, fileName: 'ep01.ja.vtt');
+      expect(vttCues.length, 1);
+      expect(vttCues.first.startMs, 1500);
+      expect(vttCues.first.endMs, 4250);
+      // Standalone parenthesized line must NOT be blanked out by speaker-tag filter!
+      final jpParsed = SubtitleParser.parseJapaneseCue(
+        vttCues.first.rawText,
+        filterSoundEffects: true,
+      );
+      expect(jpParsed.isSoundEffectOnly, isFalse);
+      expect(jpParsed.cleanText, contains('やっと会えたね'));
+
+      const compactSrt = '''1
+00:00:01,000 --> 00:00:02,500
+最初のセリフ
+2
+00:00:03,10 --> 00:00:05,000
+次のセリフ''';
+      final srtCues = SubtitleParser.parse(compactSrt, fileName: 'compact.srt');
+      expect(srtCues.length, 2);
+      expect(srtCues[1].startMs, 3100);
+      expect(srtCues[1].plainText, '次のセリフ');
+
+      // UTF-16 LE BOM check
+      const utf16Sample = '1\r\n00:00:02,000 --> 00:00:04,000\r\n日本語字幕テスト\r\n';
+      final leBytes = BytesBuilder()..add([0xFF, 0xFE]);
+      for (final unit in utf16Sample.codeUnits) {
+        leBytes.add([unit & 0xFF, (unit >> 8) & 0xFF]);
+      }
+      final decoded = SubtitleParser.decodeSubtitleBytes(leBytes.toBytes());
+      final leCues = SubtitleParser.parse(decoded, fileName: 'utf16.srt');
+      expect(leCues.length, 1);
+      expect(leCues.first.plainText, '日本語字幕テスト');
     });
   });
 
@@ -302,6 +348,73 @@ Dialogue: 0,0:00:03.00,0:00:06.00,Signs,,0,0,0,,{\\pos(640,120)}中央諸国
 
       // verify PitchAccentBadge mora splitter handles 'きょうみ' as 3 morae: きょ, う, み
       expect(PitchAccentBadge.splitMorae('きょうみ'), ['きょ', 'う', 'み']);
+    });
+
+    test('purges .kyomi_meta posters, banners, and SQLite rows when series or episodes are deleted', () async {
+      final mediaRoot = Directory(p.join(tempDir.path, 'Media'));
+      LibraryRepository.setTestRootPath(mediaRoot.path);
+      addTearDown(() => LibraryRepository.setTestRootPath(null));
+
+      final seriesDir = await LibraryRepository.ensureSeriesFolder('Sousou no Frieren');
+      final videoFile = File(p.join(seriesDir.path, 'Frieren - 01.mkv'));
+      final subFile = File(p.join(seriesDir.path, 'Frieren - 01.ja.srt'));
+      await videoFile.writeAsBytes(List<int>.filled(1024, 0x42));
+      await subFile.writeAsString('1\n00:00:01,000 --> 00:00:03,000\n旅の終わり\n');
+
+      // Write cached .kyomi_meta (meta.json + poster.jpg + banner.jpg)
+      final metaDir = SeriesMetadataService.metaDirForSeries(seriesDir.path);
+      await metaDir.create(recursive: true);
+      await File(p.join(metaDir.path, 'poster.jpg')).writeAsBytes([1, 2, 3, 4]);
+      await File(p.join(metaDir.path, 'banner.jpg')).writeAsBytes([5, 6, 7, 8]);
+      const meta = SeriesMetadata(
+        anilistId: 154587,
+        titleRomaji: 'Sousou no Frieren',
+        titleNative: '葬送のフリーレン',
+        episodes: {
+          1: EpisodeMetaEntry(
+            episodeNumber: 1,
+            titleEn: "The Journey's End",
+            titleJa: '冒険の終わり',
+          ),
+        },
+      );
+      await File(p.join(metaDir.path, 'meta.json'))
+          .writeAsString(jsonEncode(meta.toJson()));
+
+      await LibraryRepository.saveWatchProgress(
+        videoPath: videoFile.path,
+        positionMs: 60000,
+        durationMs: 1440000,
+      );
+
+      final snap = await LibraryRepository.scanLibrary();
+      expect(snap.seriesList.length, 1);
+      final folder = snap.seriesList.first;
+      expect(folder.metadata?.titleNative, '葬送のフリーレン');
+      expect(folder.posterPath, isNotNull);
+      expect(folder.bannerPath, isNotNull);
+      expect(folder.episodes.first.episodeTitleEn, "The Journey's End");
+      expect(folder.episodes.first.episodeTitleJa, '冒険の終わり');
+
+      // Delete the series -> must wipe folder, .kyomi_meta, poster.jpg, banner.jpg, AND watch_progress
+      await LibraryRepository.deleteSeries(folder);
+      expect(await seriesDir.exists(), isFalse);
+      expect(await metaDir.exists(), isFalse);
+
+      final db = await AppDatabase.instance();
+      final remainingRows = await db.query('watch_progress');
+      expect(remainingRows, isEmpty);
+
+      // Simulate user deleting .mkv/.srt externally via Files app while leaving .kyomi_meta behind
+      final orphanSeries = await LibraryRepository.ensureSeriesFolder('Orphan Show');
+      final orphanMetaDir = SeriesMetadataService.metaDirForSeries(orphanSeries.path);
+      await orphanMetaDir.create(recursive: true);
+      await File(p.join(orphanMetaDir.path, 'poster.jpg')).writeAsBytes([9, 9, 9]);
+
+      final afterOrphanScan = await LibraryRepository.scanLibrary();
+      expect(afterOrphanScan.seriesList, isEmpty);
+      expect(await orphanMetaDir.exists(), isFalse);
+      expect(await orphanSeries.exists(), isFalse);
     });
   });
 }

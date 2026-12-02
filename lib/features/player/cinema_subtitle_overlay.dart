@@ -53,6 +53,7 @@ class CinemaSubtitleOverlay extends StatelessWidget {
   final SubtitleCue? primaryCue;
   final SubtitleCue? secondaryCue;
   final bool showSecondary;
+  final bool hudVisible;
   final SubtitleStyleConfig config;
   final int? highlightedStart;
   final int? highlightedEnd;
@@ -65,6 +66,7 @@ class CinemaSubtitleOverlay extends StatelessWidget {
     required this.primaryCue,
     this.secondaryCue,
     this.showSecondary = false,
+    this.hudVisible = false,
     required this.config,
     this.highlightedStart,
     this.highlightedEnd,
@@ -100,12 +102,20 @@ class CinemaSubtitleOverlay extends StatelessWidget {
       return const SizedBox.shrink();
     }
 
-    return Positioned(
+    final baseBottom = isCompactPhone
+        ? (config.bottomMargin * 0.55).clamp(12.0, 60.0)
+        : config.bottomMargin;
+    // Automatically lift subtitles above the bottom player HUD bar when visible!
+    final liftedBottom = hudVisible
+        ? (baseBottom < 126.0 ? 126.0 : baseBottom + 40.0)
+        : baseBottom;
+
+    return AnimatedPositioned(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
       left: 32,
       right: 32,
-      bottom: isCompactPhone
-          ? (config.bottomMargin * 0.55).clamp(12.0, 60.0)
-          : config.bottomMargin,
+      bottom: liftedBottom,
       child: GestureDetector(
         behavior: HitTestBehavior.translucent,
         onHorizontalDragEnd: (details) {
@@ -361,7 +371,21 @@ class _StrokedCinemaText extends StatelessWidget {
 
     return Stack(
       children: [
-        // Pass 1: Thick rounded black vector stroke + soft cinema drop shadow
+        // Pass 1: Soft cinema drop shadow
+        Text(
+          text,
+          style: baseStyle.copyWith(
+            color: Colors.transparent,
+            shadows: const [
+              Shadow(
+                color: Color(0xD8000000),
+                offset: Offset(0, 2.5),
+                blurRadius: 6.0,
+              ),
+            ],
+          ),
+        ),
+        // Pass 2: Thick rounded black vector stroke
         Text(
           text,
           style: baseStyle.copyWith(
@@ -371,16 +395,9 @@ class _StrokedCinemaText extends StatelessWidget {
               ..strokeJoin = StrokeJoin.round
               ..strokeCap = StrokeCap.round
               ..color = Colors.black,
-            shadows: const [
-              Shadow(
-                color: Color(0xCC000000),
-                offset: Offset(0, 2.5),
-                blurRadius: 6.0,
-              ),
-            ],
           ),
         ),
-        // Pass 2: Crisp solid fill
+        // Pass 3: Crisp solid fill
         Text(
           text,
           style: baseStyle.copyWith(color: fillColor),
