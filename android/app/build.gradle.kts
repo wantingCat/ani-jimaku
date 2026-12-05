@@ -1,3 +1,4 @@
+import com.android.build.api.dsl.LibraryExtension
 import java.security.KeyStore
 import java.util.Properties
 
@@ -5,6 +6,25 @@ plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+// Force older plugin subprojects (e.g. file_picker / network_info_plus on android-34, jni on android-35)
+// up to compileSdk 36 so checkReleaseAarMetadata against flutter_plugin_android_lifecycle succeeds.
+rootProject.subprojects {
+    if (name != "app") {
+        val enforceMinCompileSdk: Project.() -> Unit = {
+            extensions.findByType(LibraryExtension::class.java)?.let { libExt ->
+                if ((libExt.compileSdk ?: 0) < 36) {
+                    libExt.compileSdk = 36
+                }
+            }
+        }
+        if (state.executed) {
+            enforceMinCompileSdk()
+        } else {
+            afterEvaluate { enforceMinCompileSdk() }
+        }
+    }
 }
 
 val keystoreProperties = Properties()
@@ -15,7 +35,7 @@ if (keystorePropertiesFile.exists()) {
 
 android {
     namespace = "com.kyomi.kyomi"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = maxOf(flutter.compileSdkVersion, 36)
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -25,8 +45,8 @@ android {
 
     defaultConfig {
         applicationId = "com.kyomi.kyomi"
-        minSdk = maxOf(flutter.minSdkVersion, 21)
-        targetSdk = flutter.targetSdkVersion
+        minSdk = maxOf(flutter.minSdkVersion, 24)
+        targetSdk = maxOf(flutter.targetSdkVersion, 36)
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
@@ -61,6 +81,10 @@ android {
             } else {
                 signingConfigs.getByName("debug")
             }
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 }
