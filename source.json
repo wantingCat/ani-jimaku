@@ -1,0 +1,103 @@
+{
+  "name": "Kyomi (興味) Official Repo",
+  "identifier": "com.kyomi.repo",
+  "subtitle": "Anime immersion player with Yomitan popups for iPad & iPhone",
+  "description": "Official AltStore & SideStore repository for Kyomi (興味) — watch MKV anime with Crunchyroll-scale Japanese subtitles, 1-tap subtitle auto-retiming, Wi-Fi browser drag-and-drop, and Yomitan dictionary popups.",
+  "iconURL": "https://raw.githubusercontent.com/wantingCat/ani-jimaku/main/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024%401x.png",
+  "website": "https://github.com/wantingCat/ani-jimaku",
+  "tintColor": "7B93FF",
+  "featuredApps": [
+    "com.kyomi.kyomi"
+  ],
+  "apps": [
+    {
+      "name": "Kyomi",
+      "bundleIdentifier": "com.kyomi.kyomi",
+      "developerName": "wantingCat",
+      "version": "1.0.7",
+      "versionDate": "2026-12-05",
+      "versionDescription": "Kyomi v1.0.7 — Cinema-grade Japanese subtitles, 1-tap Auto-Retime, Wi-Fi transfer, and Yomitan dictionary popups.",
+      "downloadURL": "https://github.com/wantingCat/ani-jimaku/releases/download/v1.0.7/Kyomi.ipa",
+      "localizedDescription": "Kyomi (興味) is a dark-first anime immersion video player for iPad and iPhone.\n\n• Hardware-accelerated MKV / 10-bit HEVC / FLAC playback (libmpv)\n• Crunchyroll/Netflix-grade large Japanese subtitles with broadcast furigana\n• Tap any word to auto-pause and open a Yomitan popup (Jitendex, pitch accent, frequency, kanji)\n• 1-Tap Auto-Retime out-of-sync Japanese subtitles against embedded English tracks\n• Built-in Wi-Fi browser drag-and-drop transfer",
+      "iconURL": "https://raw.githubusercontent.com/wantingCat/ani-jimaku/main/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024%401x.png",
+      "tintColor": "7B93FF",
+      "category": "utilities",
+      "size": 17376970,
+      "sha256": "05dbe65c07782d596bfbd708725665db7e6a692471249106f28e163f115ca6dc",
+      "minOSVersion": "15.0",
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "Hosts a local Wi-Fi transfer page so you can drag and drop anime MKVs, subtitles, and Yomitan dictionaries from your PC browser."
+        }
+      },
+      "versions": [
+        {
+          "version": "1.0.7",
+          "buildVersion": "7",
+          "date": "2026-12-05",
+          "localizedDescription": "Kyomi v1.0.7 — Cinema-grade Japanese subtitles, 1-tap Auto-Retime, Wi-Fi transfer, and Yomitan dictionary popups.",
+          "downloadURL": "https://github.com/wantingCat/ani-jimaku/releases/download/v1.0.7/Kyomi.ipa",
+          "size": 17376970,
+          "sha256": "05dbe65c07782d596bfbd708725665db7e6a692471249106f28e163f115ca6dc",
+          "minOSVersion": "15.0",
+          "appPermissions": {
+            "entitlements": [],
+            "privacy": {
+              "NSLocalNetworkUsageDescription": "Hosts a local Wi-Fi transfer page so you can drag and drop anime MKVs, subtitles, and Yomitan dictionaries from your PC browser."
+            }
+          }
+        },
+        {
+          "version": "1.0.5",
+          "buildVersion": "5",
+          "date": "2026-12-02",
+          "localizedDescription": "Kyomi v1.0.5 — Cinema-grade Japanese subtitles, 1-tap Auto-Retime, Wi-Fi transfer, and Yomitan dictionary popups.",
+          "downloadURL": "https://github.com/wantingCat/ani-jimaku/releases/download/v1.0.5/Kyomi.ipa",
+          "size": 17310822,
+          "sha256": "f9266339be03fee6b6be3ec1c9eb54b498743e728632b9e83f00064451aaa554",
+          "minOSVersion": "15.0",
+          "appPermissions": {
+            "entitlements": [],
+            "privacy": {
+              "NSLocalNetworkUsageDescription": "Hosts a local Wi-Fi transfer page so you can drag and drop anime MKVs, subtitles, and Yomitan dictionaries from your PC browser."
+            }
+          }
+        },
+        {
+          "version": "1.0.4",
+          "buildVersion": "4",
+          "date": "2026-12-02",
+          "localizedDescription": "Kyomi v1.0.4 — Cinema-grade Japanese subtitles, 1-tap Auto-Retime, Wi-Fi transfer, and Yomitan dictionary popups.",
+          "downloadURL": "https://github.com/wantingCat/ani-jimaku/releases/download/v1.0.4/Kyomi.ipa",
+          "size": 17225260,
+          "sha256": "c32cbb363b933ffd46a90bc6acc995718d5d7d929deda884cdf3022c5cd856a8",
+          "minOSVersion": "15.0",
+          "appPermissions": {
+            "entitlements": [],
+            "privacy": {
+              "NSLocalNetworkUsageDescription": "Hosts a local Wi-Fi transfer page so you can drag and drop anime MKVs, subtitles, and Yomitan dictionaries from your PC browser."
+            }
+          }
+        },
+        {
+          "version": "1.0.3",
+          "buildVersion": "3",
+          "date": "2026-12-02",
+          "localizedDescription": "Kyomi v1.0.3 — Cinema-grade Japanese subtitles, 1-tap Auto-Retime, Wi-Fi transfer, and Yomitan dictionary popups.",
+          "downloadURL": "https://github.com/wantingCat/ani-jimaku/releases/download/v1.0.3/Kyomi.ipa",
+          "size": 17221376,
+          "sha256": "72a070e0351a77ac1f604507ca7dfe5074a7e48e5124ecff7ee64a9fafc94a88",
+          "minOSVersion": "15.0",
+          "appPermissions": {
+            "entitlements": [],
+            "privacy": {
+              "NSLocalNetworkUsageDescription": "Hosts a local Wi-Fi transfer page so you can drag and drop anime MKVs, subtitles, and Yomitan dictionaries from your PC browser."
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "news": []
+}
