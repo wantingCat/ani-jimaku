@@ -754,7 +754,7 @@ class SeriesMetadataService {
   }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 7)
-      ..userAgent = 'Kyomi/1.1 (+https://github.com/wantingCat/ani-jimaku)';
+      ..userAgent = 'Kyomi/1.1 (+https://github.com/wantingCat/kyomi-mobile)';
     try {
       final req = await client.openUrl(method, uri);
       headers?.forEach(req.headers.set);
@@ -776,7 +776,7 @@ class SeriesMetadataService {
   static Future<void> _downloadFile(Uri uri, File target) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 7)
-      ..userAgent = 'Kyomi/1.1 (+https://github.com/wantingCat/ani-jimaku)';
+      ..userAgent = 'Kyomi/1.1 (+https://github.com/wantingCat/kyomi-mobile)';
     final temp = File('${target.path}.tmp');
     try {
       final req = await client.getUrl(uri);

@@ -35,7 +35,7 @@ def main() -> None:
     digest = sha256_file(ipa_path)
     today = datetime.date.today().isoformat()
 
-    repo_slug = os.environ.get("GITHUB_REPOSITORY", "wantingCat/ani-jimaku")
+    repo_slug = os.environ.get("GITHUB_REPOSITORY", "wantingCat/kyomi-mobile")
     icon_url = f"https://raw.githubusercontent.com/{repo_slug}/main/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024%401x.png"
 
     existing_versions = []
@@ -45,9 +45,14 @@ def main() -> None:
                 prev = json.load(f)
             apps = prev.get("apps", [])
             if apps and isinstance(apps[0].get("versions"), list):
-                existing_versions = [
-                    v for v in apps[0]["versions"] if v.get("version") != version
-                ]
+                for v in apps[0]["versions"]:
+                    if v.get("version") == version:
+                        continue
+                    if isinstance(v.get("downloadURL"), str):
+                        v["downloadURL"] = v["downloadURL"].replace(
+                            "wantingCat/ani-jimaku", repo_slug
+                        )
+                    existing_versions.append(v)
         except Exception:
             existing_versions = []
 

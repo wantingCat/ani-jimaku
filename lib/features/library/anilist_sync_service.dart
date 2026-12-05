@@ -546,7 +546,7 @@ class AniListSyncService {
 
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 8)
-      ..userAgent = 'Kyomi/1.2 (+https://github.com/wantingCat/ani-jimaku)';
+      ..userAgent = 'Kyomi/1.2 (+https://github.com/wantingCat/kyomi-mobile)';
     try {
       final req = await client.postUrl(Uri.parse('https://graphql.anilist.co'));
       req.headers.set('content-type', 'application/json');
