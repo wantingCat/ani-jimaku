@@ -446,6 +446,155 @@ class SeriesMetadataService {
         .toList();
   }
 
+  /// Writes exact metadata + optional Base64-decoded poster/banner artwork
+  /// pushed from Kyomi Desktop (`POST /api/series`) directly into `.kyomi_meta/`.
+  /// If artwork wasn't bundled and [anilistId] is present, fetches missing art by exact ID.
+  static Future<void> writeSyncedMetadata({
+    required String seriesDirPath,
+    int? anilistId,
+    Map<String, dynamic>? rawMetadata,
+    List<int>? posterBytes,
+    List<int>? bannerBytes,
+  }) async {
+    final seriesDir = Directory(seriesDirPath);
+    if (!await seriesDir.exists()) return;
+
+    SeriesMetadata? parsedMeta;
+    if (rawMetadata != null) {
+      final merged = Map<String, dynamic>.from(rawMetadata);
+      if (anilistId != null && merged['anilistId'] == null) {
+        merged['anilistId'] = anilistId;
+      }
+      parsedMeta = SeriesMetadata.fromJson(merged);
+    }
+
+    final effectiveId = parsedMeta?.anilistId ?? anilistId;
+
+    // If Desktop only sent `anilistId` without full metadata, try exact ID lookup online
+    if (parsedMeta == null && effectiveId != null && effectiveId > 0) {
+      final exact = await fetchCandidateById(effectiveId);
+      if (exact != null && posterBytes == null && bannerBytes == null) {
+        await applyCandidate(seriesDirPath, exact);
+        return;
+      }
+      if (exact != null) {
+        final aniZip = await _fetchAniZip(effectiveId);
+        parsedMeta = SeriesMetadata(
+          anilistId: exact.anilistId,
+          titleRomaji: exact.titleRomaji,
+          titleEnglish: exact.titleEnglish,
+          titleNative: exact.titleNative,
+          synopsis: exact.synopsis,
+          format: exact.format,
+          status: exact.status,
+          season: exact.season,
+          seasonYear: exact.seasonYear,
+          averageScore: exact.averageScore,
+          totalEpisodes: exact.totalEpisodes,
+          studio: exact.studio,
+          genres: exact.genres,
+          coverColorHex: exact.coverColorHex,
+          episodes: aniZip.episodes,
+        );
+      } else {
+        parsedMeta = SeriesMetadata(anilistId: effectiveId);
+      }
+    }
+
+    if (parsedMeta == null && posterBytes == null && bannerBytes == null) {
+      return;
+    }
+
+    final metaDir = metaDirForSeries(seriesDirPath);
+    await evictCachedImages(seriesDirPath);
+    if (await metaDir.exists()) {
+      await metaDir.delete(recursive: true);
+    }
+    await metaDir.create(recursive: true);
+
+    if (parsedMeta != null) {
+      final metaFile = File(p.join(metaDir.path, _metaFileName));
+      await metaFile.writeAsString(jsonEncode(parsedMeta.toJson()));
+    }
+
+    if (posterBytes != null && posterBytes.isNotEmpty) {
+      await File(p.join(metaDir.path, _posterFileName))
+          .writeAsBytes(posterBytes);
+    }
+    if (bannerBytes != null && bannerBytes.isNotEmpty) {
+      await File(p.join(metaDir.path, _bannerFileName))
+          .writeAsBytes(bannerBytes);
+    }
+
+    // Best-effort online artwork fill if Desktop sent JSON metadata without base64 images
+    if (effectiveId != null &&
+        effectiveId > 0 &&
+        (posterBytes == null || bannerBytes == null)) {
+      final exact = await fetchCandidateById(effectiveId);
+      if (exact != null && await seriesDir.exists()) {
+        if (posterBytes == null && exact.coverImageUrl != null) {
+          await _downloadFile(
+            Uri.parse(exact.coverImageUrl!),
+            File(p.join(metaDir.path, _posterFileName)),
+          );
+        }
+        if (bannerBytes == null && exact.bannerImageUrl != null) {
+          await _downloadFile(
+            Uri.parse(exact.bannerImageUrl!),
+            File(p.join(metaDir.path, _bannerFileName)),
+          );
+        }
+      }
+    }
+  }
+
+  /// Fetches an exact AniList media entry by numeric ID (`Media(id: $id)`).
+  static Future<AniListCandidate?> fetchCandidateById(int anilistId) async {
+    if (anilistId <= 0) return null;
+    const gql = r'''
+      query ($id: Int) {
+        Media(id: $id, type: ANIME) {
+          id
+          format
+          status
+          episodes
+          season
+          seasonYear
+          averageScore
+          genres
+          description(asHtml: false)
+          title { romaji english native }
+          coverImage { extraLarge large color }
+          bannerImage
+          studios(isMain: true) { nodes { name } }
+        }
+      }
+    ''';
+
+    final resText = await _httpRequestString(
+      Uri.parse('https://graphql.anilist.co'),
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'accept': 'application/json',
+      },
+      body: jsonEncode({
+        'query': gql,
+        'variables': {'id': anilistId},
+      }),
+    );
+    if (resText == null) return null;
+    try {
+      final root = jsonDecode(resText);
+      final dataMap = root is Map ? root['data'] : null;
+      final media = dataMap is Map ? dataMap['Media'] : null;
+      if (media is Map) {
+        return AniListCandidate.fromGraphQl(Map<String, dynamic>.from(media));
+      }
+    } catch (_) {}
+    return null;
+  }
+
   /// Saves the selected [candidate] + `api.ani.zip` episode titles + poster/banner
   /// strictly inside `<seriesDirPath>/.kyomi_meta/`, wiping any previous artwork first.
   static Future<void> applyCandidate(

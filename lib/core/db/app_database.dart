@@ -36,13 +36,18 @@ class AppDatabase {
 
     _instance = await openDatabase(
       dbPath,
-      version: 1,
+      version: 2,
       onConfigure: (db) async {
         await db.rawQuery('PRAGMA journal_mode = WAL');
         await db.execute('PRAGMA foreign_keys = ON');
       },
       onCreate: (db, version) async {
         await _createSchema(db);
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await _createV2Tables(db);
+        }
       },
     );
     return _instance!;
@@ -133,7 +138,20 @@ class AppDatabase {
       )
     ''');
 
+    await _createV2Tables(db);
     await ensureLookupIndexes(db);
+  }
+
+  static Future<void> _createV2Tables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS anilist_scrobble_queue (
+        anilist_id INTEGER NOT NULL,
+        episode_number INTEGER NOT NULL,
+        total_episodes INTEGER,
+        queued_at INTEGER NOT NULL,
+        PRIMARY KEY (anilist_id, episode_number)
+      )
+    ''');
   }
 
   static Future<void> ensureLookupIndexes(DatabaseExecutor db) async {

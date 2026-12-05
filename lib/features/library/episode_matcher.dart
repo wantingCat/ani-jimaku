@@ -31,13 +31,34 @@ class EpisodeMatcher {
   static bool isDictionaryZip(String filePath) =>
       p.extension(filePath).toLowerCase() == '.zip';
 
+  /// Strips subtitle extension and trailing language/CC/retimed tags so
+  /// `<stem>.ja.srt`, `<stem>.ja.cc.srt`, and `<stem>.ja.retimed.srt` all
+  /// resolve to `<stem>`.
+  static String baseStemWithoutTrackSuffixes(String filePathOrName) {
+    String stem = p.basenameWithoutExtension(filePathOrName);
+    stem = stem.replaceAll(
+      RegExp(
+        r'(?:\.(?:ja|jp|jpn|japanese|en|eng|english|chs|cht))?(?:\.(?:cc|retimed|sdh|forced))+$|\.(?:ja|jp|jpn|japanese|en|eng|english|chs|cht)$',
+        caseSensitive: false,
+      ),
+      '',
+    );
+    return stem.trim();
+  }
+
   /// Extracts a canonical episode number (supports decimals like `12.5` for OVAs)
   /// from messy anime release filenames while ignoring `[CRC32]`, `(1080p)`,
   /// `x264`, `x265`, `10bit`, `264`, `720p`, `AAC2.0`, etc.
   static double? extractEpisodeNumber(String filePathOrName) {
     String name = p.basenameWithoutExtension(filePathOrName);
-    // Strip trailing language suffix like `.ja`, `.jpn`, `.en` on double extensions
-    name = name.replaceAll(RegExp(r'\.(ja|jp|jpn|en|eng|chs|cht)$', caseSensitive: false), '');
+    // Strip trailing language + `.cc` / `.retimed` / `.sdh` / `.forced` suffixes on multi-dot extensions
+    name = name.replaceAll(
+      RegExp(
+        r'(?:\.(?:ja|jp|jpn|en|eng|chs|cht))?(?:\.(?:cc|retimed|sdh|forced))+$|\.(?:ja|jp|jpn|en|eng|chs|cht)$',
+        caseSensitive: false,
+      ),
+      '',
+    );
 
     // Strip bracketed hashes/tags `[SubsPlease]`, `[A1B2C3D4]`, `(1080p)`, `(BD 1920x1080)`
     String cleaned = name

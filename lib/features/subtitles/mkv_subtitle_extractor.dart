@@ -9,6 +9,8 @@ class EmbeddedSubtitleTrackInfo {
   final String language;
   final String name;
   final bool isZlibCompressed;
+  final bool isForced;
+  final bool isDefault;
 
   const EmbeddedSubtitleTrackInfo({
     required this.trackNumber,
@@ -16,6 +18,8 @@ class EmbeddedSubtitleTrackInfo {
     required this.language,
     required this.name,
     this.isZlibCompressed = false,
+    this.isForced = false,
+    this.isDefault = true,
   });
 
   bool get isTextTrack =>
@@ -37,13 +41,21 @@ class EmbeddedSubtitleTrackInfo {
   }
 
   bool get isSignsOnly {
+    if (isForced) return true;
     final n = name.toLowerCase();
-    return n.contains('sign') || n.contains('song');
+    return n.contains('s&s') ||
+        n.contains('s & s') ||
+        n.contains('sign') ||
+        n.contains('song') ||
+        n.contains('forced') ||
+        n.contains('typeset') ||
+        n.contains('karaoke');
   }
 
   String get displayLabel {
     final parts = <String>[
       if (name.isNotEmpty) name,
+      if (isForced && !name.toLowerCase().contains('forced')) '(Forced)',
       if (language.isNotEmpty) '[${language.toUpperCase()}]',
       '(#$trackNumber)',
     ];
@@ -65,6 +77,76 @@ class ExtractedMkvSubtitles {
 /// subtitle demuxer. Runs in a background `Isolate` (`compute`), seeking past
 /// video/audio blocks in `O(blocks)` without buffering video frames in memory.
 class MkvSubtitleExtractor {
+  static final RegExp _earlyDistributorBumperRe = RegExp(
+    r'\b(netflix|crunchyroll|aniplex|funimation|hidive)\b',
+    caseSensitive: false,
+  );
+
+  static bool isEarlyBumperCue(int startMs, String plainText) {
+    if (startMs > 20000) return false;
+    return _earlyDistributorBumperRe.hasMatch(plainText);
+  }
+
+  /// Counts deduplicated spoken dialogue cues (`!c.isSignOrSong`), collapsing
+  /// simultaneous `<40ms` ASS typesetting/animation frames into a single event.
+  static int countUniqueDialogueCues(List<SubtitleCue> cues) {
+    if (cues.isEmpty) return 0;
+    int count = 0;
+    int? lastStartMs;
+    for (final c in cues) {
+      if (c.isSignOrSong || isEarlyBumperCue(c.startMs, c.plainText)) continue;
+      if (lastStartMs == null || (c.startMs - lastStartMs).abs() >= 40) {
+        count++;
+        lastStartMs = c.startMs;
+      }
+    }
+    return count;
+  }
+
+  /// Selects the best spoken dialogue reference track (for Peek EN & Auto-Retime),
+  /// strictly excluding `FlagForced` / `S&S` / `Signs & Songs` tracks first and
+  /// ranking candidates by deduplicated spoken dialogue cue density.
+  static EmbeddedSubtitleTrackInfo? selectBestReferenceTrack(
+    ExtractedMkvSubtitles extracted,
+  ) {
+    if (extracted.tracks.isEmpty) return null;
+
+    EmbeddedSubtitleTrackInfo? pickDensest(
+      Iterable<EmbeddedSubtitleTrackInfo> candidates, {
+      int minDialogueCues = 1,
+    }) {
+      EmbeddedSubtitleTrackInfo? best;
+      int bestCount = minDialogueCues - 1;
+      for (final t in candidates) {
+        final cues = extracted.cuesByTrack[t.trackNumber] ?? const [];
+        final count = countUniqueDialogueCues(cues);
+        if (count > bestCount) {
+          bestCount = count;
+          best = t;
+        }
+      }
+      return best;
+    }
+
+    // 1. Non-forced, non-signs English dialogue tracks ranked by spoken cue count
+    final enDialogue = pickDensest(
+      extracted.tracks.where((t) => t.isEnglish && !t.isForced && !t.isSignsOnly),
+    );
+    if (enDialogue != null) return enDialogue;
+
+    // 2. Non-forced, non-signs non-Japanese dialogue tracks (e.g. untagged [UND] full dialogue)
+    final nonJpDialogue = pickDensest(
+      extracted.tracks.where((t) => !t.isJapanese && !t.isForced && !t.isSignsOnly),
+    );
+    if (nonJpDialogue != null) return nonJpDialogue;
+
+    // 3. Fallback only if an MKV mis-flagged its sole full English dialogue track as forced
+    return pickDensest(
+      extracted.tracks.where((t) => t.isEnglish),
+      minDialogueCues: 25,
+    );
+  }
+
   static Future<ExtractedMkvSubtitles> extractFromFile(String filePath) async {
     final lower = filePath.toLowerCase();
     if (!lower.endsWith('.mkv') && !lower.endsWith('.webm')) {
@@ -241,6 +323,8 @@ class MkvSubtitleExtractor {
         String langBcp = '';
         String name = '';
         bool isZlib = false;
+        bool isDefault = true;
+        bool isForced = false;
 
         while (raf.positionSync() < entryEnd) {
           final subId = _readElementId(raf, entryEnd);
@@ -252,6 +336,10 @@ class MkvSubtitleExtractor {
             trackNum = _readUint(raf, subSz);
           } else if (subId == 0x83 && subSz <= 8) {
             trackType = _readUint(raf, subSz);
+          } else if (subId == 0x88 && subSz <= 8) {
+            isDefault = _readUint(raf, subSz) != 0;
+          } else if (subId == 0x55AA && subSz <= 8) {
+            isForced = _readUint(raf, subSz) != 0;
           } else if (subId == 0x86 && subSz <= 64) {
             codecId = _readString(raf, subSz);
           } else if (subId == 0x22B59C && subSz <= 32) {
@@ -276,6 +364,8 @@ class MkvSubtitleExtractor {
               language: langBcp.isNotEmpty ? langBcp : lang,
               name: name,
               isZlibCompressed: isZlib,
+              isForced: isForced,
+              isDefault: isDefault,
             ),
           );
         }
@@ -412,6 +502,9 @@ class MkvSubtitleExtractor {
     final durMs = (durationTicks * scaleNs) ~/ 1000000;
     final endMs = durMs > 0 ? startMs + durMs : startMs;
 
+    final clampedStart = startMs < 0 ? 0 : startMs;
+    final clampedEnd = endMs < 0 ? 0 : endMs;
+
     // Matroska S_TEXT/ASS block format: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
     final parsed = _decodeMkvSubBlock(rawStr);
     if (parsed.plainText.isEmpty) return;
@@ -419,11 +512,12 @@ class MkvSubtitleExtractor {
     cuesOut[trackNum]!.add(
       SubtitleCue(
         index: 0,
-        startMs: startMs < 0 ? 0 : startMs,
-        endMs: endMs < 0 ? 0 : endMs,
+        startMs: clampedStart,
+        endMs: clampedEnd,
         rawText: parsed.rawText,
         plainText: parsed.plainText,
-        isSignOrSong: parsed.isSignOrSong,
+        isSignOrSong:
+            parsed.isSignOrSong || isEarlyBumperCue(clampedStart, parsed.plainText),
       ),
     );
   }

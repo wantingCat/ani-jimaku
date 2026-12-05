@@ -441,6 +441,86 @@ class YomitanLookupService {
     return rows.map(SavedWordEntry.fromRow).toList();
   }
 
+  static Future<List<SavedWordEntry>> listSavedWordsSince(int sinceMs) async {
+    final db = await AppDatabase.instance();
+    final rows = await db.query(
+      'saved_words',
+      where: 'created_at >= ?',
+      whereArgs: [sinceMs],
+      orderBy: 'created_at ASC',
+    );
+    return rows.map(SavedWordEntry.fromRow).toList();
+  }
+
+  /// Upserts words synced from Kyomi Desktop, deduplicating on
+  /// `(expression, reading, sentence)`. Returns count of newly inserted rows.
+  static Future<int> upsertSyncedWords(
+    List<Map<String, dynamic>> incomingWords,
+  ) async {
+    if (incomingWords.isEmpty) return 0;
+    final db = await AppDatabase.instance();
+    int inserted = 0;
+
+    await db.transaction((txn) async {
+      for (final item in incomingWords) {
+        final expr = (item['expression']?.toString() ?? '').trim();
+        if (expr.isEmpty) continue;
+        final reading = (item['reading']?.toString() ?? '').trim();
+        final sentence = (item['sentence']?.toString() ?? '').trim();
+        final glossary = (item['glossarySummary'] ??
+                    item['glossary_summary'] ??
+                    item['meaning'] ??
+                    '')
+                .toString()
+                .trim();
+        final seriesTitle =
+            (item['seriesTitle'] ?? item['series_title'] ?? '').toString().trim();
+        final episodeTitle =
+            (item['episodeTitle'] ?? item['episode_title'] ?? '').toString().trim();
+        final timestampMs =
+            (item['timestampMs'] ?? item['timestamp_ms'] as num?) is num
+                ? ((item['timestampMs'] ?? item['timestamp_ms']) as num).toInt()
+                : 0;
+        final createdAt =
+            (item['createdAt'] ?? item['created_at']) is num
+                ? ((item['createdAt'] ?? item['created_at']) as num).toInt()
+                : DateTime.now().millisecondsSinceEpoch;
+
+        final existing = await txn.query(
+          'saved_words',
+          columns: ['id', 'glossary_summary'],
+          where: 'expression = ? AND reading = ? AND sentence = ?',
+          whereArgs: [expr, reading, sentence],
+          limit: 1,
+        );
+
+        if (existing.isEmpty) {
+          await txn.insert('saved_words', {
+            'expression': expr,
+            'reading': reading,
+            'glossary_summary': glossary,
+            'sentence': sentence,
+            'series_title': seriesTitle,
+            'episode_title': episodeTitle,
+            'timestamp_ms': timestampMs,
+            'created_at': createdAt,
+          });
+          inserted++;
+        } else if (glossary.isNotEmpty &&
+            ((existing.first['glossary_summary'] as String?) ?? '').isEmpty) {
+          await txn.update(
+            'saved_words',
+            {'glossary_summary': glossary},
+            where: 'id = ?',
+            whereArgs: [existing.first['id']],
+          );
+        }
+      }
+    });
+
+    return inserted;
+  }
+
   static Future<void> deleteSavedWord(int id) async {
     final db = await AppDatabase.instance();
     await db.delete('saved_words', where: 'id = ?', whereArgs: [id]);

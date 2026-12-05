@@ -13,6 +13,7 @@ import '../../core/theme/kyomi_theme.dart';
 import '../dictionary/dictionary_models.dart';
 import '../dictionary/yomitan_lookup_service.dart';
 import '../dictionary/yomitan_popup_card.dart';
+import '../library/episode_matcher.dart';
 import '../library/library_repository.dart';
 import '../subtitles/mkv_subtitle_extractor.dart';
 import '../subtitles/subtitle_models.dart';
@@ -57,9 +58,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   bool _initialSeekDone = false;
   bool _audioAutoSelected = false;
   double _playbackRate = 1.0;
+  final GlobalKey _bottomHudKey = GlobalKey();
+  double _measuredBottomHudTopFromBottom = 0.0;
 
   // Subtitles & Auto-Retime state
   String? _activePrimarySubPath;
+  String? _preRetimeOriginalSubPath;
   List<SubtitleCue> _primaryCues = const [];
   List<SubtitleCue>? _preRetimeBackupCues;
   List<SubtitleCue> _secondaryCues = const [];
@@ -221,6 +225,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     // 1. Load external primary subtitle if present (UTF-8 / UTF-16 resilient)
     if (_activePrimarySubPath != null &&
         await File(_activePrimarySubPath!).exists()) {
+      if (!_activePrimarySubPath!.toLowerCase().endsWith('.retimed.srt')) {
+        _preRetimeOriginalSubPath = _activePrimarySubPath;
+      } else {
+        _preRetimeOriginalSubPath = _findOriginalNonRetimedSubPath();
+      }
       try {
         final raw =
             await SubtitleParser.readSubtitleFile(File(_activePrimarySubPath!));
@@ -259,12 +268,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       _extractingEmbedded = false;
       _embeddedSubs = extracted;
 
-      // Pick best embedded reference/English dialogue track (excluding Signs & Songs)
-      final enFull = extracted.tracks
-              .where((t) => t.isEnglish && !t.isSignsOnly)
-              .firstOrNull ??
-          extracted.tracks.where((t) => t.isEnglish).firstOrNull ??
-          extracted.tracks.where((t) => !t.isJapanese && !t.isSignsOnly).firstOrNull;
+      // Pick best embedded reference/English dialogue track by deduplicated spoken dialogue density
+      // (strictly excluding FlagForced / "S&S" / Signs & Songs tracks first)
+      final enFull = MkvSubtitleExtractor.selectBestReferenceTrack(extracted);
 
       if (_secondaryCues.isEmpty && enFull != null) {
         _selectedEmbeddedSecondaryTrack = enFull.trackNumber;
@@ -451,6 +457,30 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   // --- 1-Tap Auto-Retime Subtitles ---
 
+  String _retimedSidecarPath() {
+    final dir = p.dirname(widget.episode.videoPath);
+    final stem = p.basenameWithoutExtension(widget.episode.videoPath);
+    return p.join(dir, '$stem.ja.retimed.srt');
+  }
+
+  String? _findOriginalNonRetimedSubPath() {
+    if (_preRetimeOriginalSubPath != null &&
+        !_preRetimeOriginalSubPath!.toLowerCase().endsWith('.retimed.srt')) {
+      return _preRetimeOriginalSubPath;
+    }
+    final nonRetimed = widget.availableSeriesSubtitles
+        .where((s) => !s.toLowerCase().endsWith('.retimed.srt'))
+        .toList();
+    return EpisodeMatcher.matchSubtitlesForVideo(
+      widget.episode.videoPath,
+      nonRetimed,
+    ).primarySubtitle;
+  }
+
+  bool get _canUndoRetime =>
+      _preRetimeBackupCues != null ||
+      (_activePrimarySubPath?.toLowerCase().endsWith('.retimed.srt') ?? false);
+
   Future<void> _runAutoRetime() async {
     if (_primaryCues.isEmpty) {
       _showToast('Load a Japanese subtitle file first.');
@@ -468,18 +498,70 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     setState(() => _retiming = true);
     await Future<void>.delayed(const Duration(milliseconds: 16));
 
-    final sourceCues = _preRetimeBackupCues ?? _primaryCues;
+    final originalPath = (_activePrimarySubPath != null &&
+            !_activePrimarySubPath!.toLowerCase().endsWith('.retimed.srt'))
+        ? _activePrimarySubPath
+        : _findOriginalNonRetimedSubPath();
+    if (originalPath != null) {
+      _preRetimeOriginalSubPath = originalPath;
+    }
+
+    List<SubtitleCue> sourceCues = _preRetimeBackupCues ?? _primaryCues;
+    bool loadedCleanOriginalFromDisk = false;
+    if (_preRetimeBackupCues == null &&
+        (_activePrimarySubPath?.toLowerCase().endsWith('.retimed.srt') ?? false) &&
+        originalPath != null &&
+        await File(originalPath).exists()) {
+      try {
+        final raw = await SubtitleParser.readSubtitleFile(File(originalPath));
+        final parsed = SubtitleParser.parse(raw, fileName: originalPath);
+        if (parsed.isNotEmpty) {
+          sourceCues = parsed;
+          loadedCleanOriginalFromDisk = true;
+        }
+      } catch (_) {}
+    }
+
     final summary = SubtitleRetimer.alignToReference(
       targetCues: sourceCues,
       referenceCues: _secondaryCues,
     );
 
-    // Save retimed `.retimed.srt` alongside the video so sync persists automatically!
+    if (!summary.applied) {
+      // If a stale .ja.retimed.srt was active from a prior run, clean it up and restore original!
+      if (loadedCleanOriginalFromDisk && originalPath != null) {
+        final staleFile = File(_retimedSidecarPath());
+        if (await staleFile.exists()) {
+          try {
+            await staleFile.delete();
+          } catch (_) {}
+        }
+        if (!mounted) return;
+        setState(() {
+          _primaryCues = sourceCues;
+          _activePrimarySubPath = originalPath;
+          _preRetimeBackupCues = null;
+          _subtitleOffsetMs = 0;
+          _retiming = false;
+        });
+        await _persistWatchProgress();
+      } else {
+        if (!mounted) return;
+        setState(() => _retiming = false);
+      }
+
+      _showToast(
+        summary.alreadyInSync
+            ? 'Already in sync — kept original subtitle timing.'
+            : 'Could not find a reliable sync match — kept original timing.',
+      );
+      return;
+    }
+
+    // Save retimed `.ja.retimed.srt` alongside the video only when confidence gate passed!
     String? savedPath;
     try {
-      final dir = p.dirname(widget.episode.videoPath);
-      final stem = p.basenameWithoutExtension(widget.episode.videoPath);
-      savedPath = p.join(dir, '$stem.ja.retimed.srt');
+      savedPath = _retimedSidecarPath();
       await File(savedPath).writeAsString(
         SubtitleParser.toSrt(summary.retimedCues),
       );
@@ -489,7 +571,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
     if (!mounted) return;
     setState(() {
-      _preRetimeBackupCues ??= List.of(_primaryCues);
+      _preRetimeBackupCues ??= List.of(sourceCues);
       _primaryCues = summary.retimedCues;
       _subtitleOffsetMs = 0;
       if (savedPath != null) _activePrimarySubPath = savedPath;
@@ -506,12 +588,56 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     );
   }
 
-  void _undoAutoRetime() {
-    if (_preRetimeBackupCues == null) return;
+  Future<void> _undoAutoRetime() async {
+    if (!_canUndoRetime) return;
+
+    // Delete persisted `$stem.ja.retimed.srt` on disk so EpisodeMatcher won't reload it!
+    final retimedPath = _retimedSidecarPath();
+    final pathsToDelete = <String>{
+      retimedPath,
+      if (_activePrimarySubPath != null &&
+          _activePrimarySubPath!.toLowerCase().endsWith('.retimed.srt'))
+        _activePrimarySubPath!,
+    };
+    for (final pth in pathsToDelete) {
+      try {
+        final f = File(pth);
+        if (await f.exists()) {
+          await f.delete();
+        }
+      } catch (_) {}
+    }
+
+    final restoredPath = _findOriginalNonRetimedSubPath();
+    List<SubtitleCue>? restoredCues = _preRetimeBackupCues;
+    if (restoredCues == null &&
+        restoredPath != null &&
+        await File(restoredPath).exists()) {
+      try {
+        final raw = await SubtitleParser.readSubtitleFile(File(restoredPath));
+        final parsed = SubtitleParser.parse(raw, fileName: restoredPath);
+        if (parsed.isNotEmpty) restoredCues = parsed;
+      } catch (_) {}
+    }
+
+    if (!mounted) return;
     setState(() {
-      _primaryCues = _preRetimeBackupCues!;
+      if (restoredCues != null) {
+        _primaryCues = restoredCues;
+      }
       _preRetimeBackupCues = null;
+      _activePrimarySubPath = restoredPath;
+      _subtitleOffsetMs = 0;
     });
+
+    await LibraryRepository.saveWatchProgress(
+      videoPath: widget.episode.videoPath,
+      positionMs: _position.inMilliseconds,
+      durationMs: _duration.inMilliseconds,
+      subtitleOffsetMs: _subtitleOffsetMs,
+      externalSubPath: restoredPath,
+      clearExternalSub: restoredPath == null,
+    );
     _showToast('Restored original subtitle timing.');
   }
 
@@ -545,6 +671,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     }
     setState(() {
       _activePrimarySubPath = persistentPath;
+      if (!persistentPath.toLowerCase().endsWith('.retimed.srt')) {
+        _preRetimeOriginalSubPath = persistentPath;
+      }
       _selectedEmbeddedPrimaryTrack = null;
       _primaryCues = parsed;
       _preRetimeBackupCues = null;
@@ -587,8 +716,26 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     if (_hudVisible) _scheduleHudHide();
   }
 
+  void _measureBottomHud() {
+    if (!_hudVisible) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final box = _bottomHudKey.currentContext?.findRenderObject() as RenderBox?;
+      if (box != null && box.hasSize) {
+        // Bottom HUD is Positioned(bottom: 14), so top edge from screen bottom is 14 + box.size.height
+        final totalFromBottom = 14.0 + box.size.height;
+        if ((totalFromBottom - _measuredBottomHudTopFromBottom).abs() > 1.0) {
+          setState(() => _measuredBottomHudTopFromBottom = totalFromBottom);
+        }
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_hudVisible) {
+      _measureBottomHud();
+    }
     final nowSubMs = _effectiveSubTimeMs;
     final activePrimary = _findActiveCue(_primaryCues, nowSubMs);
     final activeSecondary =
@@ -653,12 +800,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
             ],
           ),
 
-          // 3. Cinema-Grade Crunchyroll / Netflix Japanese Subtitle Overlay
+          // 3. Smoked-Glass Bottom Player HUD (rendered beneath subtitle layer so glass blur never hides text)
+          if (_hudVisible) _buildBottomHud(),
+
+          // 4. Cinema-Grade Crunchyroll / Netflix Japanese Subtitle Overlay
           CinemaSubtitleOverlay(
             primaryCue: activePrimary,
             secondaryCue: activeSecondary,
             showSecondary: _showEnglishSecondary,
             hudVisible: _hudVisible,
+            hudBottomClearance: _measuredBottomHudTopFromBottom,
+            extraRightMargin: _transcriptOpen ? 348.0 : 0.0,
             config: _subStyle,
             highlightedStart: _highlightStart,
             highlightedEnd: _highlightEnd,
@@ -671,11 +823,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
             onSwipeNextLine: () => _jumpRelativeSubtitleLine(1),
           ),
 
-          // 4. Smoked-Glass Player HUD (Top + Bottom Pills)
-          if (_hudVisible) ...[
-            _buildTopHud(),
-            _buildBottomHud(),
-          ],
+          // 5. Smoked-Glass Top Player HUD
+          if (_hudVisible) _buildTopHud(),
 
           // 5. Collapsible Live Transcript Drawer
           if (_transcriptOpen) _buildTranscriptDrawer(activePrimary),
@@ -831,6 +980,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       right: 24,
       bottom: 14,
       child: SafeArea(
+        key: _bottomHudKey,
         top: false,
         child: SmokedGlassPanel(
           borderRadius: BorderRadius.circular(20),
@@ -1109,11 +1259,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                   : 'Auto-Retime to Embedded Subs',
                             ),
                           ),
-                          if (_preRetimeBackupCues != null)
+                          if (_canUndoRetime)
                             OutlinedButton(
-                              onPressed: () {
-                                _undoAutoRetime();
-                                setModalState(() {});
+                              onPressed: () async {
+                                await _undoAutoRetime();
+                                if (ctx.mounted) setModalState(() {});
                               },
                               child: const Text('Undo Retime'),
                             ),
@@ -1274,6 +1424,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                   if (!mounted) return;
                                   setState(() {
                                     _activePrimarySubPath = extPath;
+                                    if (!extPath.toLowerCase().endsWith('.retimed.srt')) {
+                                      _preRetimeOriginalSubPath = extPath;
+                                    }
                                     _selectedEmbeddedPrimaryTrack = null;
                                     _primaryCues = parsed;
                                     _preRetimeBackupCues = null;

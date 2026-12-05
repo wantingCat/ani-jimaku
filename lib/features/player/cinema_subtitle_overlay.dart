@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../../core/theme/kyomi_theme.dart';
 import '../subtitles/subtitle_models.dart';
@@ -54,6 +55,8 @@ class CinemaSubtitleOverlay extends StatelessWidget {
   final SubtitleCue? secondaryCue;
   final bool showSecondary;
   final bool hudVisible;
+  final double hudBottomClearance;
+  final double extraRightMargin;
   final SubtitleStyleConfig config;
   final int? highlightedStart;
   final int? highlightedEnd;
@@ -67,6 +70,8 @@ class CinemaSubtitleOverlay extends StatelessWidget {
     this.secondaryCue,
     this.showSecondary = false,
     this.hudVisible = false,
+    this.hudBottomClearance = 0.0,
+    this.extraRightMargin = 0.0,
     required this.config,
     this.highlightedStart,
     this.highlightedEnd,
@@ -102,19 +107,36 @@ class CinemaSubtitleOverlay extends StatelessWidget {
       return const SizedBox.shrink();
     }
 
-    final baseBottom = isCompactPhone
-        ? (config.bottomMargin * 0.55).clamp(12.0, 60.0)
-        : config.bottomMargin;
-    // Automatically lift subtitles above the bottom player HUD bar when visible!
-    final liftedBottom = hudVisible
-        ? (baseBottom < 126.0 ? 126.0 : baseBottom + 40.0)
-        : baseBottom;
+    final safePadding = MediaQuery.paddingOf(context);
+    final safeBottom = math.max(
+      safePadding.bottom,
+      MediaQuery.viewPaddingOf(context).bottom * 0.6,
+    );
+
+    final baseBottom = (isCompactPhone
+            ? (config.bottomMargin * 0.55).clamp(12.0, 60.0)
+            : config.bottomMargin) +
+        (safeBottom * 0.5);
+
+    // Respect exact measured bottom HUD height + SafeArea home indicator + breathing gap!
+    final fallbackHudClearance =
+        safeBottom + (isCompactPhone ? 138.0 : 152.0);
+    final minHudClearance = hudBottomClearance > 0
+        ? hudBottomClearance + 16.0
+        : fallbackHudClearance;
+    final liftedBottom =
+        hudVisible ? math.max(baseBottom, minHudClearance) : baseBottom;
+
+    final horizontalEdge = isCompactPhone ? 20.0 : 32.0;
+    final rightEdge = size.width >= 680
+        ? horizontalEdge + extraRightMargin
+        : horizontalEdge;
 
     return AnimatedPositioned(
       duration: const Duration(milliseconds: 180),
       curve: Curves.easeOutCubic,
-      left: 32,
-      right: 32,
+      left: horizontalEdge,
+      right: rightEdge,
       bottom: liftedBottom,
       child: GestureDetector(
         behavior: HitTestBehavior.translucent,

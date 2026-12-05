@@ -60,11 +60,15 @@ class RetimeSummary {
   final int segmentsCount;
   final List<int> segmentOffsetsMs;
   final double matchConfidence;
+  final bool applied;
+  final bool alreadyInSync;
 
   const RetimeSummary({
     required this.retimedCues,
     required this.segmentsCount,
     required this.segmentOffsetsMs,
     required this.matchConfidence,
+    this.applied = true,
+    this.alreadyInSync = false,
   });
 }

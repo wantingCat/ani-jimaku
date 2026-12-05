@@ -1,4 +1,4 @@
-name: Build Kyomi iOS IPA & Update AltStore Repo
+name: Build Kyomi iOS IPA, Android APK & Update AltStore Repo
 
 on:
   push:
@@ -7,11 +7,99 @@ on:
   workflow_dispatch:
 
 jobs:
+  build-android-apk:
+    name: Build Signed Android APKs (arm64 + Universal)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Flutter (Stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install Dependencies & Run Unit Tests
+        run: |
+          flutter pub get
+          flutter test
+
+      - name: Compute Version Numbers
+        id: ver
+        run: |
+          BUILD_NUM="${{ github.run_number }}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            APP_VER="${GITHUB_REF#refs/tags/v}"
+          else
+            APP_VER="1.0.${BUILD_NUM}"
+          fi
+          echo "app_ver=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Consistent Release Keystore
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${SECRET_KEYSTORE_B64}" ]]; then
+            echo "${SECRET_KEYSTORE_B64}" | base64 --decode > android/app/kyomi-release.p12
+            STORE_PASS="${SECRET_STORE_PASS}"
+            KEY_ALIAS="${SECRET_KEY_ALIAS:-kyomi}"
+            KEY_PASS="${SECRET_KEY_PASS:-${SECRET_STORE_PASS}}"
+          else
+            base64 --decode scripts/kyomi_release_keystore.p12.b64 > android/app/kyomi-release.p12
+            STORE_PASS="kyomi-release-key"
+            KEY_ALIAS="kyomi"
+            KEY_PASS="kyomi-release-key"
+          fi
+
+          keytool -list -keystore android/app/kyomi-release.p12 -storepass "${STORE_PASS}" >/dev/null
+          cat > android/key.properties <<EOF
+          storePassword=${STORE_PASS}
+          keyPassword=${KEY_PASS}
+          keyAlias=${KEY_ALIAS}
+          storeFile=kyomi-release.p12
+          EOF
+
+      - name: Build Split-ABI & Universal Release APKs
+        run: |
+          # 1. Slim arm64-v8a APK (force exact versionCode so Obtainium/in-place updates match cleanly)
+          flutter build apk --release --split-per-abi \
+            -P force-version-code-ignoring-abi=true \
+            --build-name="${{ steps.ver.outputs.app_ver }}" \
+            --build-number="${{ steps.ver.outputs.build_num }}"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk Kyomi-arm64-v8a.apk
+
+          # 2. Universal APK (arm64-v8a + armeabi-v7a + x86_64)
+          flutter build apk --release \
+            --build-name="${{ steps.ver.outputs.app_ver }}" \
+            --build-number="${{ steps.ver.outputs.build_num }}"
+          cp build/app/outputs/flutter-apk/app-release.apk Kyomi-universal.apk
+          ls -lh Kyomi-arm64-v8a.apk Kyomi-universal.apk
+
+      - name: Upload Android APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kyomi-Android-APKs
+          path: |
+            Kyomi-arm64-v8a.apk
+            Kyomi-universal.apk
+          if-no-files-found: error
+
   build-ios-ipa:
-    name: Build AltStore-Verified IPA & Publish Repo
+    name: Build AltStore-Verified iOS IPA
     runs-on: macos-latest
-    permissions:
-      contents: write
 
     steps:
       - name: Checkout Repository
@@ -34,14 +122,11 @@ jobs:
           BUILD_NUM="${{ github.run_number }}"
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             APP_VER="${GITHUB_REF#refs/tags/v}"
-            TAG_NAME="${GITHUB_REF#refs/tags/}"
           else
             APP_VER="1.0.${BUILD_NUM}"
-            TAG_NAME="v1.0.${BUILD_NUM}"
           fi
           echo "app_ver=${APP_VER}" >> "$GITHUB_OUTPUT"
           echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
-          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Build iOS Release Bundle (No Codesign)
         run: |
@@ -59,7 +144,6 @@ jobs:
           python3 scripts/fix_macho_for_altstore.py Payload/Runner.app
 
           # 2. Compile AltStore's exact ldid fork (commit 6a6a92de) and dry-run re-signing
-          #    on a copy of Runner.app to 100% guarantee AltStore / SideStore installation!
           set -euo pipefail
           git clone --quiet https://github.com/rileytestut/ldid.git /tmp/altstore-ldid-src
           git -C /tmp/altstore-ldid-src checkout --quiet 6a6a92de56ae2110e4d6f292b315df0f586d6af5
@@ -90,22 +174,58 @@ jobs:
           path: Kyomi.ipa
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+  publish-release:
+    name: Publish Unified GitHub Release & Update AltStore Repo
+    needs: [ build-android-apk, build-ios-ipa ]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Compute Version Numbers
+        id: ver
+        run: |
+          BUILD_NUM="${{ github.run_number }}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            APP_VER="${GITHUB_REF#refs/tags/v}"
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+          else
+            APP_VER="1.0.${BUILD_NUM}"
+            TAG_NAME="v1.0.${BUILD_NUM}"
+          fi
+          echo "app_ver=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Download Built Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Publish Unified GitHub Release (iOS IPA + Android APKs)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag_name }}
           name: "Kyomi ${{ steps.ver.outputs.tag_name }}"
-          body: "AltStore & SideStore verified universal iPad/iPhone build (`Kyomi.ipa`)."
-          files: Kyomi.ipa
+          body: |
+            ### Downloads
+            - **Android (Recommended 64-bit):** `Kyomi-arm64-v8a.apk` (slim build for modern Android phones & tablets)
+            - **Android (Universal):** `Kyomi-universal.apk`
+            - **iPadOS / iOS (AltStore & SideStore):** `Kyomi.ipa` (or update via the AltStore source repo)
+          files: |
+            Kyomi.ipa
+            Kyomi-arm64-v8a.apk
+            Kyomi-universal.apk
 
       - name: Update AltStore / SideStore Repository Branch (`altstore`)
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         run: |
           DOWNLOAD_URL="https://github.com/${{ github.repository }}/releases/download/${{ steps.ver.outputs.tag_name }}/Kyomi.ipa"
           mkdir -p /tmp/altstore-branch
 
-          # Fetch existing source.json from altstore branch if it already exists
           if git ls-remote --exit-code --heads origin altstore >/dev/null 2>&1; then
             git fetch origin altstore
             git show origin/altstore:source.json > /tmp/altstore-branch/source.json || true

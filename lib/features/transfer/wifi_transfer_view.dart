@@ -37,11 +37,14 @@ class _WifiTransferViewState extends State<WifiTransferView> {
 
     if (!widget.server.isRunning) {
       _toggleServer();
+    } else {
+      widget.server.setViewKeepAwake(true);
     }
   }
 
   @override
   void dispose() {
+    widget.server.setViewKeepAwake(false);
     _sub?.cancel();
     super.dispose();
   }
@@ -50,8 +53,10 @@ class _WifiTransferViewState extends State<WifiTransferView> {
     setState(() => _starting = true);
     try {
       if (widget.server.isRunning) {
+        widget.server.setViewKeepAwake(false);
         await widget.server.stop();
       } else {
+        widget.server.setViewKeepAwake(true);
         await widget.server.start();
       }
     } finally {

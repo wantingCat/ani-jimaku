@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import '../../core/db/app_database.dart';
+import 'anilist_sync_service.dart';
 import 'episode_matcher.dart';
 import 'series_metadata_service.dart';
 
@@ -138,6 +140,21 @@ class LibraryRepository {
       final d = Directory(_overrideRootPath!);
       if (!await d.exists()) await d.create(recursive: true);
       return d;
+    }
+    if (Platform.isAndroid) {
+      try {
+        // App-specific external directory (/Android/data/com.kyomi.kyomi/files/Media):
+        // requires ZERO Android storage permissions, is visible over USB MTP on PC,
+        // and is wiped automatically by Android on app uninstall!
+        final extDir = await getExternalStorageDirectory();
+        if (extDir != null) {
+          final androidMedia = Directory(p.join(extDir.path, 'Media'));
+          if (!await androidMedia.exists()) {
+            await androidMedia.create(recursive: true);
+          }
+          return androidMedia;
+        }
+      } catch (_) {}
     }
     final docs = await getApplicationDocumentsDirectory();
     final root = Directory(p.join(docs.path, 'Media'));
@@ -353,6 +370,9 @@ class LibraryRepository {
       (a, b) => a.displayTitle.toLowerCase().compareTo(b.displayTitle.toLowerCase()),
     );
 
+    // Opportunistically flush any offline-queued AniList scrobbles in the background
+    unawaited(AniListSyncService.flushQueue());
+
     return LibrarySnapshot(
       seriesList: seriesList,
       continueWatching: latestWatched,
@@ -384,6 +404,9 @@ class LibraryRepository {
     required int durationMs,
     int? subtitleOffsetMs,
     String? externalSubPath,
+    bool clearExternalSub = false,
+    int? updatedAtMs,
+    bool triggerAniListScrobble = true,
   }) async {
     final db = await AppDatabase.instance();
     final seriesName = p.basename(p.dirname(videoPath));
@@ -403,22 +426,225 @@ class LibraryRepository {
       }
     }
 
+    final effectiveDuration = durationMs > 0
+        ? durationMs
+        : ((prev?['duration_ms'] as int?) ?? 0);
+
     await db.insert(
       'watch_progress',
       {
         'video_path': videoPath,
         'position_ms': positionMs,
-        'duration_ms': durationMs > 0
-            ? durationMs
-            : ((prev?['duration_ms'] as int?) ?? 0),
+        'duration_ms': effectiveDuration,
         'subtitle_offset_ms': subtitleOffsetMs ??
             ((prev?['subtitle_offset_ms'] as int?) ?? 0),
-        'external_sub_path':
-            externalSubPath ?? (prev?['external_sub_path'] as String?),
-        'updated_at': DateTime.now().millisecondsSinceEpoch,
+        'external_sub_path': clearExternalSub
+            ? null
+            : (externalSubPath ?? (prev?['external_sub_path'] as String?)),
+        'updated_at': updatedAtMs ?? DateTime.now().millisecondsSinceEpoch,
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+
+    if (triggerAniListScrobble) {
+      unawaited(
+        AniListSyncService.maybeScrobbleCompletedVideo(
+          videoPath: videoPath,
+          positionMs: positionMs,
+          durationMs: effectiveDuration,
+        ),
+      );
+    }
+  }
+
+  /// Prepares [seriesDir] when a fresh subtitle sidecar is uploaded (`POST /api/upload`):
+  /// 1. Deletes stale `<stem>.ja.retimed.srt` or older `.ja.*` sidecars with a different extension
+  ///    so old auto-retimed files never shadow newly synced Desktop subtitles.
+  /// 2. Clears any pinned `external_sub_path` and resets `subtitle_offset_ms = 0` in `watch_progress`
+  ///    for the matching episode in [seriesDir].
+  static Future<void> prepareCleanSubtitleReplacement(
+    Directory seriesDir,
+    String uploadedFileName,
+  ) async {
+    if (!await seriesDir.exists()) return;
+    final uploadedLower = uploadedFileName.toLowerCase();
+    final targetStem =
+        EpisodeMatcher.baseStemWithoutTrackSuffixes(uploadedFileName).toLowerCase();
+    final targetEp = EpisodeMatcher.extractEpisodeNumber(uploadedFileName);
+    final isEnglishUpload = RegExp(
+      r'(^|[._\-\s])(en|eng|english)([._\-\s]|$)',
+    ).hasMatch(uploadedLower);
+
+    final matchingVideoPaths = <String>[];
+
+    await for (final entity in seriesDir.list(followLinks: false)) {
+      if (entity is! File) continue;
+      final baseName = p.basename(entity.path);
+      final lowerName = baseName.toLowerCase();
+
+      if (EpisodeMatcher.isSubtitleFile(entity.path) &&
+          lowerName != uploadedLower &&
+          !isEnglishUpload) {
+        final otherStem =
+            EpisodeMatcher.baseStemWithoutTrackSuffixes(baseName).toLowerCase();
+        final otherIsEnglish = RegExp(
+          r'(^|[._\-\s])(en|eng|english)([._\-\s]|$)',
+        ).hasMatch(lowerName);
+
+        if (otherStem == targetStem && !otherIsEnglish) {
+          final isStaleRetimed = lowerName.endsWith('.retimed.srt');
+          final isDifferentExtSidecar =
+              p.extension(lowerName) != p.extension(uploadedLower) ||
+              lowerName != uploadedLower;
+          if (isStaleRetimed || isDifferentExtSidecar) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
+      } else if (EpisodeMatcher.isVideoFile(entity.path)) {
+        final vStem = p.basenameWithoutExtension(baseName).toLowerCase();
+        final vEp = EpisodeMatcher.extractEpisodeNumber(baseName);
+        if (vStem == targetStem ||
+            (targetEp != null && vEp != null && (targetEp - vEp).abs() < 0.001)) {
+          matchingVideoPaths.add(entity.path);
+        }
+      }
+    }
+
+    if (matchingVideoPaths.isEmpty) return;
+    final db = await AppDatabase.instance();
+    final seriesName = p.basename(seriesDir.path);
+    final allRows = await db.query('watch_progress');
+
+    for (final vPath in matchingVideoPaths) {
+      final relKey = _relativeMediaKey(seriesName, vPath);
+      for (final row in allRows) {
+        final rowPath = row['video_path'] as String;
+        if (rowPath == vPath ||
+            _relativeMediaKey(p.basename(p.dirname(rowPath)), rowPath) == relKey) {
+          await db.update(
+            'watch_progress',
+            {
+              'external_sub_path': null,
+              'subtitle_offset_ms': 0,
+            },
+            where: 'video_path = ?',
+            whereArgs: [rowPath],
+          );
+        }
+      }
+    }
+  }
+
+  /// Applies incoming Desktop watch progress items using **Newest `updatedAt` wins**,
+  /// matching `(anilistId, episodeNumber)` first, then `(seriesName, videoName)` /
+  /// `(seriesName, episodeNumber)`, while preserving `external_sub_path` and `subtitle_offset_ms`.
+  static Future<int> syncWatchProgressFromRemote(
+    List<Map<String, dynamic>> items,
+  ) async {
+    if (items.isEmpty) return 0;
+    final lib = await scanLibrary();
+    if (lib.seriesList.isEmpty) return 0;
+
+    int updatedCount = 0;
+
+    EpisodeItem? findMatchingEpisode({
+      required int? anilistId,
+      required double? epNum,
+      required String seriesName,
+      required String videoName,
+    }) {
+      // 1. Match by (anilistId, episodeNumber)
+      if (anilistId != null && anilistId > 0 && epNum != null) {
+        for (final s in lib.seriesList) {
+          if (s.metadata?.anilistId == anilistId) {
+            for (final ep in s.episodes) {
+              if (ep.episodeNumber != null &&
+                  (ep.episodeNumber! - epNum).abs() < 0.001) {
+                return ep;
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Match by (seriesName, videoName)
+      final sLower = seriesName.toLowerCase();
+      final vLower = videoName.toLowerCase();
+      if (sLower.isNotEmpty && vLower.isNotEmpty) {
+        for (final s in lib.seriesList) {
+          if (s.name.toLowerCase() == sLower ||
+              s.displayTitle.toLowerCase() == sLower) {
+            for (final ep in s.episodes) {
+              if (p.basename(ep.videoPath).toLowerCase() == vLower) {
+                return ep;
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Match by (seriesName, episodeNumber)
+      if (sLower.isNotEmpty && epNum != null) {
+        for (final s in lib.seriesList) {
+          if (s.name.toLowerCase() == sLower ||
+              s.displayTitle.toLowerCase() == sLower) {
+            for (final ep in s.episodes) {
+              if (ep.episodeNumber != null &&
+                  (ep.episodeNumber! - epNum).abs() < 0.001) {
+                return ep;
+              }
+            }
+          }
+        }
+      }
+
+      return null;
+    }
+
+    for (final raw in items) {
+      final anilistId = (raw['anilistId'] as num?)?.toInt();
+      final epNum = (raw['episodeNumber'] as num?)?.toDouble();
+      final seriesName = (raw['seriesName']?.toString() ?? '').trim();
+      final videoName = (raw['videoName']?.toString() ?? '').trim();
+      final incomingPos = (raw['positionMs'] as num?)?.toInt() ?? 0;
+      final incomingDur = (raw['durationMs'] as num?)?.toInt() ?? 0;
+      final incomingCompleted = raw['completed'] == true;
+      final incomingUpdatedAt = (raw['updatedAt'] as num?)?.toInt() ?? 0;
+      if (incomingUpdatedAt <= 0) continue;
+
+      final localEp = findMatchingEpisode(
+        anilistId: anilistId,
+        epNum: epNum,
+        seriesName: seriesName,
+        videoName: videoName,
+      );
+      if (localEp == null) continue;
+
+      final localUpdatedAt = localEp.lastWatchedAt?.millisecondsSinceEpoch ?? 0;
+      if (incomingUpdatedAt <= localUpdatedAt) continue;
+
+      int effDur = incomingDur > 0 ? incomingDur : localEp.totalDurationMs;
+      int effPos = incomingPos;
+      if (incomingCompleted && effPos <= 0 && effDur <= 0) {
+        effDur = 1;
+        effPos = 1;
+      } else if (incomingCompleted && effDur > 0 && effPos < (effDur * 0.90).round()) {
+        effPos = effDur;
+      }
+
+      await saveWatchProgress(
+        videoPath: localEp.videoPath,
+        positionMs: effPos,
+        durationMs: effDur,
+        updatedAtMs: incomingUpdatedAt,
+        triggerAniListScrobble: false,
+      );
+      updatedCount++;
+    }
+
+    return updatedCount;
   }
 
   /// If [seriesDir] no longer has any video or subtitle files, deletes `.kyomi_meta/`

@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'core/theme/kyomi_theme.dart';
 import 'features/dictionary/dictionaries_settings_view.dart';
 import 'features/library/library_view.dart';
@@ -50,6 +52,17 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
   void initState() {
     super.initState();
     _transferServer.onLibraryChanged.add(_handleServerUpdatedLibrary);
+    unawaited(_maybeAutoStartLanServer());
+  }
+
+  Future<void> _maybeAutoStartLanServer() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final autoStart = prefs.getBool('auto_start_lan_sync') ?? false;
+      if (autoStart && !_transferServer.isRunning) {
+        await _transferServer.start();
+      }
+    } catch (_) {}
   }
 
   @override
@@ -61,11 +74,16 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
 
   void _handleServerUpdatedLibrary() {
     _libraryKey.currentState?.reload();
+    _savedWordsKey.currentState?.reload();
     _dictsKey.currentState?.reload();
   }
 
   void _selectTab(int idx) {
     setState(() => _selectedIndex = idx);
+    _transferServer.setViewKeepAwake(idx == 1);
+    if (idx == 1 && !_transferServer.isRunning) {
+      unawaited(_transferServer.start());
+    }
     if (idx == 0) _libraryKey.currentState?.reload();
     if (idx == 2) _savedWordsKey.currentState?.reload();
     if (idx == 3) _dictsKey.currentState?.reload();
@@ -74,7 +92,7 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
   @override
   Widget build(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
-    final useSidebarRail = width >= 700; // Native iPad / Desktop sidebar layout
+    final useSidebarRail = width >= 700;
 
     final pages = <Widget>[
       LibraryView(
@@ -83,7 +101,10 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
       ),
       WifiTransferView(server: _transferServer),
       SavedWordsView(key: _savedWordsKey),
-      DictionariesSettingsView(key: _dictsKey),
+      DictionariesSettingsView(
+        key: _dictsKey,
+        transferServer: _transferServer,
+      ),
     ];
 
     if (useSidebarRail) {
@@ -125,7 +146,7 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
                 NavigationRailDestination(
                   icon: Icon(Icons.wifi_tethering_outlined),
                   selectedIcon: Icon(Icons.wifi_tethering_rounded),
-                  label: Text('Wi-Fi Drop'),
+                  label: Text('Wi-Fi Sync'),
                 ),
                 NavigationRailDestination(
                   icon: Icon(Icons.star_border_rounded),
@@ -133,9 +154,9 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
                   label: Text('Saved'),
                 ),
                 NavigationRailDestination(
-                  icon: Icon(Icons.menu_book_outlined),
-                  selectedIcon: Icon(Icons.menu_book_rounded),
-                  label: Text('Dicts'),
+                  icon: Icon(Icons.tune_outlined),
+                  selectedIcon: Icon(Icons.tune_rounded),
+                  label: Text('Settings'),
                 ),
               ],
             ),
@@ -168,7 +189,7 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
           NavigationDestination(
             icon: Icon(Icons.wifi_tethering_outlined),
             selectedIcon: Icon(Icons.wifi_tethering_rounded),
-            label: 'Wi-Fi Drop',
+            label: 'Wi-Fi Sync',
           ),
           NavigationDestination(
             icon: Icon(Icons.star_border_rounded),
@@ -176,9 +197,9 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
             label: 'Saved',
           ),
           NavigationDestination(
-            icon: Icon(Icons.menu_book_outlined),
-            selectedIcon: Icon(Icons.menu_book_rounded),
-            label: 'Dicts',
+            icon: Icon(Icons.tune_outlined),
+            selectedIcon: Icon(Icons.tune_rounded),
+            label: 'Settings',
           ),
         ],
       ),

@@ -10,8 +10,10 @@ import 'package:shelf_router/shelf_router.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../dictionary/yomitan_importer.dart';
 import '../dictionary/yomitan_lookup_service.dart';
+import '../library/anilist_sync_service.dart';
 import '../library/episode_matcher.dart';
 import '../library/library_repository.dart';
+import '../library/series_metadata_service.dart';
 
 class TransferEvent {
   final String fileName;
@@ -30,8 +32,17 @@ class TransferEvent {
 }
 
 class WifiTransferServer {
+  static const int protocolVersion = 2;
+  static const int udpDiscoveryPort = 48888;
+  static const List<int> candidateHttpPorts = [8080, 8088, 8765, 0];
+
   HttpServer? _server;
+  RawDatagramSocket? _udpDiscoverySocket;
+  StreamSubscription<RawSocketEvent>? _udpSub;
   String? _activeUrl;
+  bool _viewWantsWakelock = false;
+  int _activeUploadCount = 0;
+
   final StreamController<TransferEvent> _eventsController =
       StreamController<TransferEvent>.broadcast();
   final VoidCallbackList onLibraryChanged = VoidCallbackList();
@@ -39,43 +50,150 @@ class WifiTransferServer {
   Stream<TransferEvent> get events => _eventsController.stream;
   bool get isRunning => _server != null;
   String? get activeUrl => _activeUrl;
+  int? get activePort => _server?.port;
 
-  Future<String> start({int preferredPort = 8080}) async {
-    if (_server != null && _activeUrl != null) return _activeUrl!;
+  static String get currentPlatformLabel {
+    if (Platform.isIOS) return 'ios';
+    if (Platform.isAndroid) return 'android';
+    return Platform.operatingSystem;
+  }
 
+  static String get currentDeviceName {
+    try {
+      final raw = Platform.localHostname.trim();
+      if (raw.isNotEmpty && raw.toLowerCase() != 'localhost') {
+        return raw;
+      }
+    } catch (_) {}
+    if (Platform.isIOS) return 'Kyomi iPad';
+    if (Platform.isAndroid) return 'Kyomi Android';
+    return 'Kyomi Device';
+  }
+
+  /// Exposes the full Protocol v2 HTTP handler for both live LAN sockets and unit tests.
+  Handler buildHandler() {
     final router = Router()
       ..get('/', _handleIndexHtml)
       ..get('/api/status', _handleStatusJson)
       ..post('/api/series', _handleCreateSeries)
       ..post('/api/upload', _handleRawFileUpload)
       ..post('/api/upload-dictionary', _handleDictionaryUpload)
-      ..delete('/api/file', _handleDeleteFile);
+      ..delete('/api/file', _handleDeleteFile)
+      ..get('/api/sync/progress', _handleGetSyncProgress)
+      ..post('/api/sync/progress', _handlePostSyncProgress)
+      ..get('/api/sync/words', _handleGetSyncWords)
+      ..post('/api/sync/words', _handlePostSyncWords)
+      ..post('/api/sync/anilist-auth', _handlePostAniListAuth);
 
-    final handler = const Pipeline().addHandler(router.call);
+    return const Pipeline().addHandler(router.call);
+  }
 
+  void setViewKeepAwake(bool keepAwake) {
+    _viewWantsWakelock = keepAwake;
+    _refreshWakelock();
+  }
+
+  void _refreshWakelock() {
+    final shouldWake =
+        _server != null && (_viewWantsWakelock || _activeUploadCount > 0);
     try {
-      _server = await shelf_io.serve(handler, InternetAddress.anyIPv4, preferredPort);
-    } on SocketException {
-      // Fallback to any available port if 8080 is taken
-      _server = await shelf_io.serve(handler, InternetAddress.anyIPv4, 0);
-    }
-
-    try {
-      await WakelockPlus.enable();
+      if (shouldWake) {
+        WakelockPlus.enable().ignore();
+      } else {
+        WakelockPlus.disable().ignore();
+      }
     } catch (_) {}
+  }
 
-    final ip = await _resolveLanIp();
+  Future<String> start({
+    int? preferredPort,
+    bool enableUdpDiscovery = true,
+    InternetAddress? bindAddress,
+  }) async {
+    if (_server != null && _activeUrl != null) return _activeUrl!;
+
+    final handler = buildHandler();
+    final addr = bindAddress ?? InternetAddress.anyIPv4;
+    final portsToTry = <int>[
+      if (preferredPort != null) preferredPort,
+      ...candidateHttpPorts.where((p) => p != preferredPort),
+    ];
+
+    HttpServer? bound;
+    Object? lastErr;
+    for (final port in portsToTry) {
+      try {
+        bound = await shelf_io.serve(handler, addr, port);
+        break;
+      } on SocketException catch (e) {
+        lastErr = e;
+      }
+    }
+    if (bound == null) {
+      throw lastErr ?? const SocketException('Unable to bind transfer server');
+    }
+    _server = bound;
+
+    final ip = bindAddress == InternetAddress.loopbackIPv4
+        ? '127.0.0.1'
+        : await _resolveLanIp();
     _activeUrl = 'http://$ip:${_server!.port}';
+
+    if (enableUdpDiscovery) {
+      await _startUdpDiscovery();
+    }
+    _refreshWakelock();
     return _activeUrl!;
   }
 
+  Future<void> _startUdpDiscovery() async {
+    await _stopUdpDiscovery();
+    try {
+      final udp = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        udpDiscoveryPort,
+        reuseAddress: true,
+      );
+      _udpDiscoverySocket = udp;
+      _udpSub = udp.listen((event) {
+        if (event != RawSocketEvent.read) return;
+        final dg = udp.receive();
+        if (dg == null || _activeUrl == null) return;
+        final msg = utf8.decode(dg.data, allowMalformed: true).trim();
+        if (msg.startsWith('KYOMI_DISCOVER')) {
+          final reply = jsonEncode({
+            'app': 'Kyomi',
+            'protocolVersion': protocolVersion,
+            'platform': currentPlatformLabel,
+            'deviceName': currentDeviceName,
+            'url': _activeUrl,
+          });
+          try {
+            udp.send(utf8.encode(reply), dg.address, dg.port);
+          } catch (_) {}
+        }
+      });
+    } catch (_) {
+      // Best-effort UDP bind — HTTP server continues even if port 48888 is busy
+    }
+  }
+
+  Future<void> _stopUdpDiscovery() async {
+    await _udpSub?.cancel();
+    _udpSub = null;
+    try {
+      _udpDiscoverySocket?.close();
+    } catch (_) {}
+    _udpDiscoverySocket = null;
+  }
+
   Future<void> stop() async {
+    await _stopUdpDiscovery();
     await _server?.close(force: true);
     _server = null;
     _activeUrl = null;
-    try {
-      await WakelockPlus.disable();
-    } catch (_) {}
+    _activeUploadCount = 0;
+    _refreshWakelock();
   }
 
   Future<String> _resolveLanIp() async {
@@ -112,31 +230,61 @@ class WifiTransferServer {
   Future<Response> _handleStatusJson(Request req) async {
     final lib = await LibraryRepository.scanLibrary();
     final dicts = await YomitanLookupService.listDictionaries();
+    final anilistConnected = await AniListSyncService.isConnected();
+
+    final seriesPayload = <Map<String, dynamic>>[];
+    for (final s in lib.seriesList) {
+      final epList = <Map<String, dynamic>>[];
+      for (final ep in s.episodes) {
+        int? subSizeBytes;
+        if (ep.primarySubtitlePath != null &&
+            ep.primarySubtitlePath!.isNotEmpty) {
+          try {
+            final sf = File(ep.primarySubtitlePath!);
+            if (await sf.exists()) {
+              subSizeBytes = await sf.length();
+            }
+          } catch (_) {}
+        }
+
+        epList.add({
+          'title': ep.displayTitle,
+          'videoName': p.basename(ep.videoPath),
+          'videoPath': ep.videoPath,
+          'sizeFormatted': LibraryRepository.formatBytes(ep.fileSizeBytes),
+          'subtitleName': ep.primarySubtitlePath != null
+              ? p.basename(ep.primarySubtitlePath!)
+              : null,
+          'episodeNumber': ep.episodeNumber,
+          'videoSizeBytes': ep.fileSizeBytes,
+          'subtitleSizeBytes': subSizeBytes,
+          'positionMs': ep.watchedPositionMs,
+          'durationMs': ep.totalDurationMs,
+          'completed': ep.isCompleted,
+          'updatedAt': ep.lastWatchedAt?.millisecondsSinceEpoch ?? 0,
+        });
+      }
+
+      seriesPayload.add({
+        'name': s.name,
+        'anilistId': s.metadata?.anilistId,
+        'titleRomaji': s.metadata?.titleRomaji,
+        'titleEnglish': s.metadata?.titleEnglish,
+        'totalFormatted': LibraryRepository.formatBytes(s.totalBytes),
+        'episodes': epList,
+        'subtitles': [for (final sub in s.allSubtitlePaths) p.basename(sub)],
+      });
+    }
 
     final payload = {
       'app': 'Kyomi',
+      'protocolVersion': protocolVersion,
+      'platform': currentPlatformLabel,
+      'deviceName': currentDeviceName,
+      'anilistConnected': anilistConnected,
       'totalBytes': lib.totalStorageBytes,
       'totalFormatted': LibraryRepository.formatBytes(lib.totalStorageBytes),
-      'series': [
-        for (final s in lib.seriesList)
-          {
-            'name': s.name,
-            'totalFormatted': LibraryRepository.formatBytes(s.totalBytes),
-            'episodes': [
-              for (final ep in s.episodes)
-                {
-                  'title': ep.displayTitle,
-                  'videoName': p.basename(ep.videoPath),
-                  'videoPath': ep.videoPath,
-                  'sizeFormatted': LibraryRepository.formatBytes(ep.fileSizeBytes),
-                  'subtitleName': ep.primarySubtitlePath != null
-                      ? p.basename(ep.primarySubtitlePath!)
-                      : null,
-                },
-            ],
-            'subtitles': [for (final sub in s.allSubtitlePaths) p.basename(sub)],
-          },
-      ],
+      'series': seriesPayload,
       'dictionaries': [
         for (final d in dicts)
           {
@@ -154,6 +302,21 @@ class WifiTransferServer {
     );
   }
 
+  static List<int>? _decodeOptionalBase64(Object? raw) {
+    if (raw is! String) return null;
+    String s = raw.trim();
+    if (s.isEmpty) return null;
+    final commaIdx = s.indexOf(',');
+    if (s.startsWith('data:') && commaIdx != -1) {
+      s = s.substring(commaIdx + 1);
+    }
+    try {
+      return base64Decode(s);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<Response> _handleCreateSeries(Request req) async {
     final body = await req.readAsString();
     final data = jsonDecode(body) as Map<String, dynamic>;
@@ -161,11 +324,37 @@ class WifiTransferServer {
     if (name.isEmpty) {
       return Response.badRequest(body: 'Series name required');
     }
+
     final dir = await LibraryRepository.ensureSeriesFolder(name);
+
+    final anilistId = (data['anilistId'] as num?)?.toInt();
+    final metadataMap = data['metadata'] is Map
+        ? Map<String, dynamic>.from(data['metadata'] as Map)
+        : null;
+    final posterBytes = _decodeOptionalBase64(data['posterBase64']);
+    final bannerBytes = _decodeOptionalBase64(data['bannerBase64']);
+
+    if (anilistId != null ||
+        metadataMap != null ||
+        posterBytes != null ||
+        bannerBytes != null) {
+      await SeriesMetadataService.writeSyncedMetadata(
+        seriesDirPath: dir.path,
+        anilistId: anilistId,
+        rawMetadata: metadataMap,
+        posterBytes: posterBytes,
+        bannerBytes: bannerBytes,
+      );
+    }
+
     onLibraryChanged.notify();
     return Response.ok(
-      jsonEncode({'name': p.basename(dir.path)}),
-      headers: {'content-type': 'application/json'},
+      jsonEncode({
+        'ok': true,
+        'name': p.basename(dir.path),
+        if (anilistId != null) 'anilistId': anilistId,
+      }),
+      headers: {'content-type': 'application/json; charset=utf-8'},
     );
   }
 
@@ -184,8 +373,12 @@ class WifiTransferServer {
     final destFile = File(p.join(seriesDir.path, safeFileName));
     final tempFile = File('${destFile.path}.part');
 
-    final contentLength = int.tryParse(req.headers['content-length'] ?? '') ?? 0;
+    final contentLength =
+        int.tryParse(req.headers['content-length'] ?? '') ?? 0;
     int received = 0;
+
+    _activeUploadCount++;
+    _refreshWakelock();
 
     final sink = tempFile.openWrite();
     try {
@@ -205,6 +398,14 @@ class WifiTransferServer {
       await sink.flush();
       await sink.close();
 
+      // Clean stale `.ja.retimed.srt` or older `.ja.*` sidecars & reset watch_progress sub override!
+      if (EpisodeMatcher.isSubtitleFile(safeFileName)) {
+        await LibraryRepository.prepareCleanSubtitleReplacement(
+          seriesDir,
+          safeFileName,
+        );
+      }
+
       if (await destFile.exists()) {
         await destFile.delete();
       }
@@ -221,8 +422,12 @@ class WifiTransferServer {
       onLibraryChanged.notify();
 
       return Response.ok(
-        jsonEncode({'ok': true, 'file': safeFileName}),
-        headers: {'content-type': 'application/json'},
+        jsonEncode({
+          'ok': true,
+          'file': safeFileName,
+          'sizeBytes': received,
+        }),
+        headers: {'content-type': 'application/json; charset=utf-8'},
       );
     } catch (e) {
       await sink.close();
@@ -236,6 +441,9 @@ class WifiTransferServer {
         ),
       );
       return Response.internalServerError(body: e.toString());
+    } finally {
+      _activeUploadCount = (_activeUploadCount - 1).clamp(0, 999);
+      _refreshWakelock();
     }
   }
 
@@ -244,8 +452,14 @@ class WifiTransferServer {
     final safeName = p.basename(rawName);
     final tmpDir = await getTemporaryDirectory();
     final tmpZip = File(
-      p.join(tmpDir.path, 'dict_${DateTime.now().millisecondsSinceEpoch}_$safeName'),
+      p.join(
+        tmpDir.path,
+        'dict_${DateTime.now().millisecondsSinceEpoch}_$safeName',
+      ),
     );
+
+    _activeUploadCount++;
+    _refreshWakelock();
 
     final sink = tmpZip.openWrite();
     try {
@@ -284,7 +498,7 @@ class WifiTransferServer {
           'dictionary': imported.title,
           'terms': imported.termCount,
         }),
-        headers: {'content-type': 'application/json'},
+        headers: {'content-type': 'application/json; charset=utf-8'},
       );
     } catch (e) {
       await sink.close();
@@ -298,6 +512,8 @@ class WifiTransferServer {
       );
       return Response.internalServerError(body: e.toString());
     } finally {
+      _activeUploadCount = (_activeUploadCount - 1).clamp(0, 999);
+      _refreshWakelock();
       if (await tmpZip.exists()) {
         await tmpZip.delete();
       }
@@ -325,8 +541,149 @@ class WifiTransferServer {
     onLibraryChanged.notify();
     return Response.ok(
       jsonEncode({'ok': true}),
-      headers: {'content-type': 'application/json'},
+      headers: {'content-type': 'application/json; charset=utf-8'},
     );
+  }
+
+  Future<Response> _handleGetSyncProgress(Request req) async {
+    final lib = await LibraryRepository.scanLibrary();
+    final items = <Map<String, dynamic>>[];
+
+    for (final s in lib.seriesList) {
+      for (final ep in s.episodes) {
+        items.add({
+          'seriesName': s.name,
+          'anilistId': s.metadata?.anilistId,
+          'videoName': p.basename(ep.videoPath),
+          'episodeNumber': ep.episodeNumber,
+          'positionMs': ep.watchedPositionMs,
+          'durationMs': ep.totalDurationMs,
+          'completed': ep.isCompleted,
+          'updatedAt': ep.lastWatchedAt?.millisecondsSinceEpoch ?? 0,
+        });
+      }
+    }
+
+    return Response.ok(
+      jsonEncode({'items': items}),
+      headers: {'content-type': 'application/json; charset=utf-8'},
+    );
+  }
+
+  Future<Response> _handlePostSyncProgress(Request req) async {
+    try {
+      final body = await req.readAsString();
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) {
+        return Response.badRequest(body: 'Expected JSON object');
+      }
+      final rawItems = decoded['items'];
+      if (rawItems is! List) {
+        return Response.badRequest(body: 'Expected items array');
+      }
+
+      final items = rawItems
+          .whereType<Map>()
+          .map((m) => Map<String, dynamic>.from(m))
+          .toList();
+      final updated = await LibraryRepository.syncWatchProgressFromRemote(items);
+      if (updated > 0) {
+        onLibraryChanged.notify();
+      }
+
+      return Response.ok(
+        jsonEncode({'ok': true, 'updated': updated}),
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    } catch (e) {
+      return Response.badRequest(body: e.toString());
+    }
+  }
+
+  Future<Response> _handleGetSyncWords(Request req) async {
+    final sinceParam = req.url.queryParameters['since'] ?? '0';
+    final sinceMs = int.tryParse(sinceParam) ?? 0;
+    final words = await YomitanLookupService.listSavedWordsSince(sinceMs);
+
+    final payload = {
+      'words': [
+        for (final w in words)
+          {
+            'id': w.id,
+            'expression': w.expression,
+            'reading': w.reading,
+            'glossarySummary': w.glossarySummary,
+            'sentence': w.sentence,
+            'seriesTitle': w.seriesTitle,
+            'episodeTitle': w.episodeTitle,
+            'timestampMs': w.timestampMs,
+            'createdAt': w.createdAt.millisecondsSinceEpoch,
+          },
+      ],
+    };
+
+    return Response.ok(
+      jsonEncode(payload),
+      headers: {'content-type': 'application/json; charset=utf-8'},
+    );
+  }
+
+  Future<Response> _handlePostSyncWords(Request req) async {
+    try {
+      final body = await req.readAsString();
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) {
+        return Response.badRequest(body: 'Expected JSON object');
+      }
+      final rawList = decoded['words'] ?? decoded['items'];
+      if (rawList is! List) {
+        return Response.badRequest(body: 'Expected words array');
+      }
+
+      final wordMaps = rawList
+          .whereType<Map>()
+          .map((m) => Map<String, dynamic>.from(m))
+          .toList();
+      final inserted = await YomitanLookupService.upsertSyncedWords(wordMaps);
+      if (inserted > 0) {
+        onLibraryChanged.notify();
+      }
+
+      return Response.ok(
+        jsonEncode({'ok': true, 'inserted': inserted}),
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    } catch (e) {
+      return Response.badRequest(body: e.toString());
+    }
+  }
+
+  Future<Response> _handlePostAniListAuth(Request req) async {
+    try {
+      final body = await req.readAsString();
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) {
+        return Response.badRequest(body: 'Expected JSON object');
+      }
+      final rawToken = decoded['token']?.toString() ?? '';
+      final account = await AniListSyncService.connectWithToken(rawToken);
+      onLibraryChanged.notify();
+
+      return Response.ok(
+        jsonEncode({
+          'ok': true,
+          'userId': account.userId,
+          'userName': account.userName,
+          'avatarUrl': account.avatarUrl,
+        }),
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    } catch (e) {
+      return Response.badRequest(
+        body: jsonEncode({'ok': false, 'error': e.toString()}),
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    }
   }
 
   Response _handleIndexHtml(Request req) {
@@ -353,16 +710,16 @@ const String _webDashboardHtml = r'''<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Kyomi 興味 — Wi-Fi Transfer</title>
+<title>Kyomi 興味 — Wi-Fi Sync &amp; Transfer</title>
 <style>
   :root {
-    --bg: #0a0b0f;
-    --surface: #13151c;
-    --elevated: #1b1e28;
-    --border: #282d3d;
-    --text: #f5f4f0;
-    --muted: #939bb0;
-    --accent: #7b93ff;
+    --bg: #0b0d14;
+    --surface: #12141f;
+    --elevated: #181b29;
+    --border: #222638;
+    --text: #f3f4f8;
+    --muted: #a2a9be;
+    --accent: #a78bfa;
     --gold: #ffd166;
     --green: #4ade80;
     --danger: #ef5350;
@@ -406,7 +763,7 @@ const String _webDashboardHtml = r'''<!DOCTYPE html>
     border-radius: 10px; padding: 9px 12px; font-size: 14px; flex: 1;
   }
   button {
-    background: var(--accent); color: #fff; border: none; border-radius: 10px;
+    background: #7c3aed; color: #fff; border: none; border-radius: 10px;
     padding: 9px 15px; font-size: 13px; font-weight: 600; cursor: pointer;
   }
   button.secondary { background: var(--elevated); border: 1px solid var(--border); color: var(--text); }
@@ -416,7 +773,7 @@ const String _webDashboardHtml = r'''<!DOCTYPE html>
     text-align: center; cursor: pointer; transition: 0.16s ease;
     background: rgba(255,255,255,0.015);
   }
-  .dropzone.dragover { border-color: var(--accent); background: rgba(123,147,255,0.09); }
+  .dropzone.dragover { border-color: var(--accent); background: rgba(167,139,250,0.09); }
   .dropzone strong { display: block; font-size: 15px; margin-bottom: 6px; }
   .dropzone span { font-size: 12.5px; color: var(--muted); }
   #queue { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
@@ -424,7 +781,7 @@ const String _webDashboardHtml = r'''<!DOCTYPE html>
     background: var(--elevated); border-radius: 10px; padding: 10px 12px; font-size: 13px;
   }
   .q-top { display: flex; justify-content: space-between; margin-bottom: 6px; }
-  .bar-bg { height: 6px; background: #0d0f14; border-radius: 99px; overflow: hidden; }
+  .bar-bg { height: 6px; background: #080910; border-radius: 99px; overflow: hidden; }
   .bar-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.1s; }
   .series-block { margin-bottom: 16px; background: var(--elevated); border-radius: 12px; padding: 14px; }
   .series-head { display: flex; justify-content: space-between; margin-bottom: 8px; font-weight: 600; }
@@ -444,8 +801,8 @@ const String _webDashboardHtml = r'''<!DOCTYPE html>
   <div class="brand">
     <div class="logo">興味</div>
     <div>
-      <h1>Kyomi Wi-Fi Transfer</h1>
-      <p>Drop anime MKVs, Japanese subtitles (.srt / .ass), and Yomitan .zip dictionaries</p>
+      <h1>Kyomi Wi-Fi Sync &amp; Transfer</h1>
+      <p>Drop anime MKVs, Japanese subtitles (.srt / .ass), and Yomitan .zip dictionaries — or sync directly with Kyomi Desktop</p>
     </div>
   </div>
   <div class="storage-pill" id="storagePill">Library: 0 MB</div>
@@ -483,7 +840,7 @@ const String _webDashboardHtml = r'''<!DOCTYPE html>
 
 <div class="card" style="margin-top: 20px;">
   <h2>On-Device Anime Library</h2>
-  <p class="sub">Files currently stored on your iPad / iPhone</p>
+  <p class="sub">Files currently stored on your device</p>
   <div id="libraryContainer">Loading...</div>
 </div>
 
@@ -493,7 +850,8 @@ let currentSeriesList = ['Unsorted Anime'];
 async function refreshStatus() {
   const res = await fetch('/api/status');
   const data = await res.json();
-  document.getElementById('storagePill').textContent = 'Library: ' + data.totalFormatted;
+  document.getElementById('storagePill').textContent =
+    (data.deviceName ? data.deviceName + ' • ' : '') + 'Library: ' + data.totalFormatted;
 
   const sel = document.getElementById('seriesSelect');
   const prevVal = sel.value;
@@ -523,7 +881,7 @@ async function refreshStatus() {
   libDiv.innerHTML = data.series.map(s => `
     <div class="series-block">
       <div class="series-head">
-        <span>📁 ${escapeHtml(s.name)}</span>
+        <span>📁 ${escapeHtml(s.titleRomaji || s.name)}</span>
         <span style="color:var(--muted);font-size:12px;">${s.totalFormatted}</span>
       </div>
       ${s.episodes.map(ep => `
@@ -534,6 +892,7 @@ async function refreshStatus() {
             ${ep.subtitleName
               ? `<span class="badge">JP Sub: ${escapeHtml(ep.subtitleName)}</span>`
               : `<span class="badge warn">Embedded / No Ext Sub</span>`}
+            ${ep.completed ? `<span class="badge">Watched ✓</span>` : ''}
           </div>
           <button class="danger" onclick="deleteFile(${JSON.stringify(ep.videoPath)})">Delete</button>
         </div>
